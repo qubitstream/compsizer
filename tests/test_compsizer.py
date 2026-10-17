@@ -21,6 +21,7 @@ from compsizer import (
     RATIO_COLUMN_WIDTH,
     SIZE_COLUMN_WIDTH,
     TREE_CHILD_LIMIT,
+    TYPE_COLUMN_WIDTH,
     BarScales,
     BrowserModel,
     CompressionStatus,
@@ -503,6 +504,27 @@ class SortingTests(unittest.TestCase):
         self.assertIs(mode, SortMode.NAME)
         self.assertIs(mode.toggled(), SortMode.SIZE)
 
+    def test_file_entries_sort_by_logical_size_and_skip_directory_scans(self) -> None:
+        root = Path("/root")
+        directory = DirectoryEntry(root / "folder", "folder")
+        smaller = DirectoryEntry(
+            root / "small", "small", EntryKind.FILE, logical_size=10
+        )
+        larger = DirectoryEntry(
+            root / "large", "large", EntryKind.FILE, logical_size=100
+        )
+        model = BrowserModel(root, ResultCache())
+        view_id = model.begin_view(root)
+        model.set_listing(view_id, DirectoryListing(root, (smaller, directory, larger)))
+
+        ordered = model.sorted_records()
+        requests = model.requests_for_missing_results()
+
+        self.assertEqual(
+            [record.entry.name for record in ordered], ["folder", "large", "small"]
+        )
+        self.assertEqual([request.path for request in requests], [directory.path])
+
     def test_visible_scan_requests_precede_offscreen_rows(self) -> None:
         root = Path("/root")
         entries = tuple(
@@ -531,6 +553,76 @@ class SortingTests(unittest.TestCase):
 
 class RenderingTests(unittest.TestCase):
     """Test visible graph behavior for complete size measurements."""
+
+    def test_file_bar_uses_largest_current_directory_item(self) -> None:
+        root = Path("/root")
+        file_path = root / "file"
+        file_entry = DirectoryEntry(file_path, "file", EntryKind.FILE, logical_size=100)
+        file_result = ScanResult(
+            file_path,
+            ScanState.COMPLETE,
+            disk_usage_bytes=25,
+            uncompressed_bytes=100,
+            referenced_bytes=100,
+            scan_method=ScanMethod.COMPSIZE,
+        )
+        directory_path = root / "large-directory"
+        directory_record = DirectoryRecord(
+            DirectoryEntry(directory_path, "large-directory"),
+            ScanResult(directory_path, ScanState.COMPLETE, 150, 200, 200),
+            1,
+        )
+        scales = BarScales.from_records(
+            [DirectoryRecord(file_entry, file_result, 0), directory_record]
+        )
+        row = DirectoryRow(
+            DirectoryRecord(file_entry, file_result, 0),
+            scales,
+        )
+
+        with patch("compsizer._directory_graph_width", return_value=8):
+            rendered = row.render()
+
+        self.assertIn("▓▒▒▒    ", rendered.plain)
+        type_start = NAME_COLUMN_WIDTH + 1
+        self.assertEqual(
+            rendered.plain[type_start : type_start + TYPE_COLUMN_WIDTH], "F"
+        )
+
+    def test_shared_bar_scale_grows_when_a_larger_file_is_measured(self) -> None:
+        root = Path("/root")
+        directory_path = root / "directory"
+        directory_result = ScanResult(directory_path, ScanState.COMPLETE, 75, 100, 100)
+        directory_record = DirectoryRecord(
+            DirectoryEntry(directory_path, "directory"), directory_result, 0
+        )
+        initial_scales = BarScales.from_records([directory_record])
+        earlier_bar = render_bar(
+            directory_result,
+            initial_scales.maximum_for(directory_result),
+            8,
+        )
+
+        file_path = root / "large-file"
+        file_result = ScanResult(
+            file_path,
+            ScanState.COMPLETE,
+            disk_usage_bytes=225,
+            uncompressed_bytes=300,
+            referenced_bytes=300,
+            scan_method=ScanMethod.COMPSIZE,
+        )
+        updated_scales = initial_scales.include(file_result)
+        updated_bar = render_bar(
+            directory_result,
+            updated_scales.maximum_for(directory_result),
+            8,
+        )
+
+        self.assertEqual(initial_scales.maximum_for(directory_result), 100)
+        self.assertEqual(updated_scales.maximum_for(directory_result), 300)
+        self.assertNotEqual(earlier_bar.plain, updated_bar.plain)
+        self.assertEqual(updated_bar.plain, "▓▓▒     ")
 
     def test_zero_size_complete_bar_is_blank(self) -> None:
         result = ScanResult(Path("/root/empty"), ScanState.COMPLETE, 0, 0, 0)
@@ -653,6 +745,7 @@ class RenderingTests(unittest.TestCase):
                 effective_width = max(
                     width,
                     NAME_COLUMN_WIDTH
+                    + TYPE_COLUMN_WIDTH
                     + RATIO_COLUMN_WIDTH
                     + SIZE_COLUMN_WIDTH
                     + FLAGS_COLUMN_WIDTH
@@ -662,12 +755,13 @@ class RenderingTests(unittest.TestCase):
                     1,
                     effective_width
                     - NAME_COLUMN_WIDTH
+                    - TYPE_COLUMN_WIDTH
                     - RATIO_COLUMN_WIDTH
                     - SIZE_COLUMN_WIDTH
                     - FLAGS_COLUMN_WIDTH
                     - 5,
                 )
-                ratio_start = NAME_COLUMN_WIDTH + graph_width + 2
+                ratio_start = NAME_COLUMN_WIDTH + TYPE_COLUMN_WIDTH + graph_width + 3
                 size_start = ratio_start + RATIO_COLUMN_WIDTH + 1
                 flags_start = size_start + SIZE_COLUMN_WIDTH + 1
 
@@ -682,7 +776,7 @@ class RenderingTests(unittest.TestCase):
 class NavigationTests(unittest.TestCase):
     """Test path normalization and direct directory enumeration."""
 
-    def test_enumeration_skips_files_and_handles_directory_symlinks(self) -> None:
+    def test_enumeration_includes_files_and_handles_directory_symlinks(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             (root / "real").mkdir()
@@ -695,13 +789,15 @@ class NavigationTests(unittest.TestCase):
 
             listing = enumerate_directories(root)
 
-            expected_names = [".hidden", "real"]
+            expected_names = [".hidden", "real", "file"]
             if os.name == "nt":
                 expected_names.insert(1, "linked")
             self.assertEqual([entry.name for entry in listing.entries], expected_names)
-            self.assertTrue(
-                all(entry.kind is EntryKind.DIRECTORY for entry in listing.entries)
+            file_entry = next(
+                entry for entry in listing.entries if entry.name == "file"
             )
+            self.assertIs(file_entry.kind, EntryKind.FILE)
+            self.assertEqual(file_entry.logical_size, len("content"))
 
     def test_windows_enumeration_keeps_volume_mount_directories_browsable(
         self,
@@ -711,9 +807,11 @@ class NavigationTests(unittest.TestCase):
             real_directory = MagicMock()
             real_directory.name = "real"
             real_directory.is_dir.return_value = True
+            real_directory.is_file.return_value = False
             mounted_volume = MagicMock()
             mounted_volume.name = "mounted-volume"
             mounted_volume.is_dir.return_value = True
+            mounted_volume.is_file.return_value = False
             scanner = MagicMock()
             scanner.__enter__.return_value = scanner
             scanner.__exit__.return_value = None
@@ -733,6 +831,7 @@ class NavigationTests(unittest.TestCase):
             directory_symlink.name = "directory-link"
             directory_symlink.is_dir.side_effect = (False, True)
             directory_symlink.is_symlink.return_value = True
+            directory_symlink.is_file.return_value = False
             scanner = MagicMock()
             scanner.__enter__.return_value = scanner
             scanner.__exit__.return_value = None
@@ -1469,9 +1568,10 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 row_text = row.render().plain
 
                 self.assertEqual(header.size.width, row.size.width)
+                self.assertEqual(header_text.index("T"), row_text.index("D"))
                 self.assertEqual(header_text.index("Bar"), row_text.index("▓"))
                 self.assertEqual(
-                    header_text.rindex("Ratio/Used") + len("Ratio/Used"),
+                    header_text.rindex("Used/Ratio") + len("Used/Ratio"),
                     row_text.rindex("10.0%") + len("10.0%"),
                 )
                 self.assertEqual(
@@ -1493,11 +1593,19 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
 
                 help_text = app.screen.query_one("#help-text", Static).render().plain
                 self.assertIn(
-                    "allocated usage (▓) in the text color and savings (▒) "
+                    "disk usage (▓) in the text color and savings (▒) "
                     "in the theme's success color",
                     help_text,
                 )
-                self.assertIn("uncompressed extent bytes. On NTFS", help_text)
+                self.assertIn(
+                    "directory rows show uncompressed extent bytes and file rows "
+                    "show logical size",
+                    help_text,
+                )
+                self.assertIn("Size sorting keeps directories first", help_text)
+                self.assertIn(
+                    "Bar lengths can change as larger file results arrive", help_text
+                )
                 self.assertIn("allocated bytes with logical bytes", help_text)
                 self.assertIn("a               Show About and license", help_text)
 
@@ -1644,6 +1752,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                         and len(directory_list.children) == DIRECTORY_PAGE_SIZE
                         and len(tree.root.children) == TREE_CHILD_LIMIT + 1
                         and "page 1/3" in app.query_one("#status").render().plain
+                        and "205 entries" in app.query_one("#status").render().plain
                     ):
                         break
                     await pilot.pause(0.01)
@@ -1651,7 +1760,9 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(app.model.records), 205)
                 self.assertEqual(len(directory_list.children), DIRECTORY_PAGE_SIZE)
                 self.assertEqual(len(tree.root.children), TREE_CHILD_LIMIT + 1)
-                self.assertIn("page 1/3", app.query_one("#status").render().plain)
+                status_text = app.query_one("#status").render().plain
+                self.assertIn("page 1/3", status_text)
+                self.assertIn("205 entries", status_text)
 
                 await pilot.press("pagedown")
                 await wait_for_page(1, root / "child-100", DIRECTORY_PAGE_SIZE)
@@ -2162,12 +2273,15 @@ class WindowsScanTests(unittest.IsolatedAsyncioTestCase):
             graph_width = (
                 120
                 - NAME_COLUMN_WIDTH
+                - TYPE_COLUMN_WIDTH
                 - RATIO_COLUMN_WIDTH
                 - SIZE_COLUMN_WIDTH
                 - FLAGS_COLUMN_WIDTH
                 - 5
             )
-            ratio_start = NAME_COLUMN_WIDTH + 1 + graph_width + 1
+            ratio_start = (
+                NAME_COLUMN_WIDTH + 1 + TYPE_COLUMN_WIDTH + 1 + graph_width + 1
+            )
             size_start = ratio_start + RATIO_COLUMN_WIDTH + 1
             flags_start = size_start + SIZE_COLUMN_WIDTH + 1
             self.assertEqual(header_text.index("Stored/Logical"), ratio_start)
