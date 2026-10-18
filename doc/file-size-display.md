@@ -1,6 +1,6 @@
 # File sizes in the current directory
 
-**Status:** Planned (issue [#2](https://metatron.exojam.com/christoph/compsizer/issues/2))
+**Status:** Implemented (issue [#2](https://metatron.exojam.com/christoph/compsizer/issues/2))
 
 ## Goal
 
@@ -16,13 +16,17 @@ directory-scanning behavior.
   collect per-file compression statistics in the background.
 - Run `compsize` once per file on Btrfs. Its report for a single file provides
   that file's extent statistics.
+- On NTFS, use the existing metadata API to measure each visible file's logical
+  and allocated sizes and its compressed and sparse attributes. Show the
+  stored/logical ratio and do not present these values as Btrfs extent data.
 - Start with files on the current page. Queue files on later pages when the
   user opens those pages.
 - Keep per-file work bounded, cancellable, and independent of navigation and
   directory results. Reuse the existing consent-based elevation flow when
   required.
-- Show the file's logical size from metadata and, when available, its
-  `compsize` extent statistics. Show a file bar with `Disk Usage` and savings.
+- Show each file's logical size from metadata. On Btrfs, show its `compsize`
+  extent statistics and a file bar with `Disk Usage` and savings. On NTFS, show
+  the stored/logical ratio and use allocated and logical sizes for the file bar.
   Use the largest measured item in the current directory as the shared scale
   for directory and file bars. The scale can grow as file scans complete.
   Label the `Disk Usage`, `Uncompressed`, and

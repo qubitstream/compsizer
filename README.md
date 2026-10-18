@@ -4,13 +4,13 @@ Browse folders and see their size statistics without waiting for full scans.
 Compsizer is a keyboard-driven terminal browser for Linux Btrfs and Windows
 NTFS. Entry names appear first; size results fill in as scans finish.
 
-![Compsizer Btrfs compression results](doc/compsizer.png)
+![Compsizer Btrfs demo with synthetic file and directory measurements](doc/compsizer.png)
 
 ## Why use it?
 
 - **Keep browsing while it scans.** Compsizer measures folders in the
-  background and shows results as they arrive. On Btrfs, it then measures files
-  on the current page.
+  background and shows results as they arrive. On Btrfs and NTFS, it then
+  measures files on the current page.
 - **See compression at a glance.** Size bars show disk usage and savings.
   Btrfs scans show compression data; NTFS scans compare logical size with
   allocated space and flag compressed or sparse files.
@@ -92,8 +92,9 @@ its child folders, for example `\\server\share\`.
   rows show logical sizes; per-file `compsize` statistics run in the background
   and appear in file details. A `~` marks a `du` estimate instead of an exact
   Btrfs measurement.
-- On NTFS, `Logical Size` is the file's logical size. `Stored/Logical` compares
-  allocated space with logical size; sparse files can affect this ratio.
+- On NTFS, file rows show logical size. Their bars and `Stored/Logical` ratios
+  compare allocated space with logical size. File details show allocated size
+  and compressed or sparse attributes.
 - The flags are `C` for compressed data found, `S` for sparse NTFS files, and
   `?` when compression status is unknown. Press `i` for scan details.
 

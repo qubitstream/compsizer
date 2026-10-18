@@ -164,6 +164,19 @@ class DirectoryEntry:
     logical_size: int | None = None
     file_identity: tuple[int, int, int, int] | None = None
 
+    def matches_file_identity(self, metadata: os.stat_result) -> bool:
+        """Compare fresh stat data with the identity captured at enumeration."""
+
+        if self.file_identity is None:
+            return False
+        current_identity = (
+            metadata.st_dev,
+            metadata.st_ino,
+            metadata.st_mtime_ns,
+            metadata.st_ctime_ns,
+        )
+        return current_identity == self.file_identity
+
 
 @dataclass(frozen=True, slots=True)
 class DirectoryListing:
@@ -1144,7 +1157,7 @@ class DuRunner:
 
 
 class WindowsScanRunner:
-    """Measure NTFS directories with read-only metadata APIs on worker threads."""
+    """Measure NTFS files and directories on bounded worker threads."""
 
     def __init__(
         self,
@@ -1159,12 +1172,26 @@ class WindowsScanRunner:
         self._worker_tasks: set[asyncio.Task[ScanResult]] = set()
 
     async def scan(self, path: Path) -> ScanResult:
-        """Select metrics by volume and scan NTFS paths without reading file data."""
+        """Select metrics by volume and scan an NTFS directory."""
+
+        return await self._run_worker(path, self._scan)
+
+    async def scan_file(self, path: Path) -> ScanResult:
+        """Read one NTFS file's sizes and compression attributes."""
+
+        return await self._run_worker(path, self._scan_file)
+
+    async def _run_worker(
+        self,
+        path: Path,
+        operation: Callable[[Path, threading.Event], ScanResult],
+    ) -> ScanResult:
+        """Run one metadata operation in a bounded, cancellable worker."""
 
         await self._scan_slots.acquire()
         cancellation = threading.Event()
         self._cancellation_events.add(cancellation)
-        worker = asyncio.create_task(asyncio.to_thread(self._scan, path, cancellation))
+        worker = asyncio.create_task(asyncio.to_thread(operation, path, cancellation))
         self._worker_tasks.add(worker)
         worker.add_done_callback(
             lambda completed: self._scan_finished(completed, cancellation)
@@ -1239,6 +1266,92 @@ class WindowsScanRunner:
             self._scan_ntfs(path, cancellation),
             filesystem_type=filesystem_type,
             scan_method=ScanMethod.NTFS_METADATA,
+        )
+
+    def _scan_file(self, path: Path, cancellation: threading.Event) -> ScanResult:
+        """Read one file's NTFS sizes and attributes without reading its data."""
+
+        if cancellation.is_set():
+            return ScanResult.error_result(path, "The file scan was canceled.")
+        try:
+            metadata = self.file_api.inspect_path(path)
+        except OSError as exc:
+            return ScanResult.error_result(path, f"Could not inspect {path}: {exc}")
+        if metadata.is_reparse_point:
+            return ScanResult(
+                path=path,
+                state=ScanState.UNAVAILABLE,
+                warning="Skipped this file reparse point.",
+                is_reparse_point=True,
+            )
+        if metadata.is_directory:
+            return ScanResult.error_result(
+                path, f"File scan target is not a file: {path}"
+            )
+        if metadata.file_identity is None:
+            return ScanResult.error_result(
+                path, f"Windows did not return a file identity for {path}"
+            )
+        if cancellation.is_set():
+            return ScanResult.error_result(path, "The file scan was canceled.")
+        try:
+            filesystem_type = self.file_api.filesystem_type(path)
+        except OSError as exc:
+            return ScanResult.error_result(
+                path, f"Could not identify the filesystem for {path}: {exc}"
+            )
+        if filesystem_type.casefold() != "ntfs":
+            filesystem_label = filesystem_type or "an unknown filesystem"
+            return ScanResult(
+                path=path,
+                state=ScanState.UNAVAILABLE,
+                warning=(
+                    f"Per-file measurements are unavailable on {filesystem_label}."
+                ),
+                filesystem_type=filesystem_type,
+            )
+        if cancellation.is_set():
+            return ScanResult.error_result(path, "The file scan was canceled.")
+        try:
+            verified_metadata = self.file_api.inspect_path(path)
+        except OSError as exc:
+            return replace(
+                ScanResult.error_result(
+                    path, f"Could not verify file after scanning: {exc}"
+                ),
+                is_ntfs=True,
+                filesystem_type=filesystem_type,
+                scan_method=ScanMethod.NTFS_METADATA,
+            )
+        if verified_metadata != metadata:
+            return replace(
+                ScanResult.error_result(
+                    path,
+                    "File changed during measurement; refresh to scan it again.",
+                ),
+                is_ntfs=True,
+                filesystem_type=filesystem_type,
+                scan_method=ScanMethod.NTFS_METADATA,
+            )
+        if cancellation.is_set():
+            return ScanResult.error_result(path, "The file scan was canceled.")
+        compression_status = (
+            CompressionStatus.PRESENT
+            if metadata.is_compressed
+            else CompressionStatus.ABSENT
+        )
+        return ScanResult(
+            path=path,
+            state=ScanState.COMPLETE,
+            disk_usage_bytes=metadata.allocated_size,
+            uncompressed_bytes=metadata.logical_size,
+            is_ntfs=True,
+            ntfs_compressed_files=int(metadata.is_compressed),
+            ntfs_sparse_files=int(metadata.is_sparse),
+            filesystem_type=filesystem_type,
+            scan_method=ScanMethod.NTFS_METADATA,
+            compression_status=compression_status,
+            files_scanned=1,
         )
 
     def _scan_ntfs(
@@ -1943,7 +2056,7 @@ class BrowserModel:
         return sort_records(self.records.values(), self.sort_mode)
 
     def mark_file_scans_unavailable(self) -> None:
-        """Mark file compression data unavailable for this filesystem."""
+        """Mark file measurements unavailable for this filesystem."""
 
         for key, record in tuple(self.records.items()):
             if record.entry.kind is not EntryKind.FILE:
@@ -1953,7 +2066,7 @@ class BrowserModel:
             self._state_counts[record.result.state] -= 1
             result = ScanResult.unavailable_result(
                 record.entry.path,
-                "Per-file compression statistics are only available on Btrfs.",
+                "Per-file measurements are unavailable on this filesystem.",
             )
             self._state_counts[result.state] += 1
             self.records[key] = DirectoryRecord(record.entry, result, record.ordinal)
@@ -2549,7 +2662,12 @@ class DirectoryRow(Static):
 
         details = [result.error] if result.error else []
         if entry is not None and entry.kind is EntryKind.FILE:
-            details.append(f"Logical size: {format_bytes(entry.logical_size)}")
+            logical_size = (
+                result.uncompressed_bytes
+                if result.is_ntfs and result.state is ScanState.COMPLETE
+                else entry.logical_size
+            )
+            details.append(f"Logical size: {format_bytes(logical_size)}")
             if result.scan_method is ScanMethod.COMPSIZE:
                 details.extend(
                     (
@@ -2558,9 +2676,20 @@ class DirectoryRow(Static):
                         f"Referenced: {format_bytes(result.referenced_bytes)}",
                     )
                 )
+            elif result.is_ntfs:
+                details.append(
+                    f"Allocated size: {format_bytes(result.disk_usage_bytes)}"
+                )
+                details.append(f"Stored/logical ratio: {format_ratio(result.ratio)}")
+                if result.compression_status is CompressionStatus.PRESENT:
+                    details.append("NTFS compression: found")
+                elif result.compression_status is CompressionStatus.ABSENT:
+                    details.append("NTFS compression: not found")
+                if result.ntfs_sparse_files:
+                    details.append("NTFS sparse file")
         if result.warning and (result.is_ntfs or not result.error):
             details.append(result.warning)
-        if result.ntfs_summary:
+        if result.ntfs_summary and (entry is None or entry.kind is not EntryKind.FILE):
             details.append(result.ntfs_summary)
         return " ".join(item for item in details if item) or None
 
@@ -2654,13 +2783,21 @@ class DirectoryRow(Static):
         return line
 
     def _render_file_row(self, result: ScanResult) -> Text:
-        """Render a file's logical size and available Btrfs extent data."""
+        """Render a file's logical size and filesystem-specific measurements."""
 
         entry = self.record.entry
         graph_width = _directory_graph_width(self.size.width)
         name = truncate_middle(entry.name, NAME_COLUMN_WIDTH)
-        disk_size = format_bytes(result.disk_usage_bytes)
-        logical_size = format_bytes(entry.logical_size)
+        disk_size = (
+            format_ratio(result.ratio)
+            if result.is_ntfs
+            else format_bytes(result.disk_usage_bytes)
+        )
+        logical_size = format_bytes(
+            result.uncompressed_bytes
+            if result.is_ntfs and result.state is ScanState.COMPLETE
+            else entry.logical_size
+        )
         if result.state is ScanState.PENDING:
             disk_size = "pending"
         elif result.state is ScanState.RUNNING:
@@ -2687,7 +2824,11 @@ class DirectoryRow(Static):
                 theme_styles=theme_styles,
             )
             if result.state is ScanState.COMPLETE
-            and result.scan_method is ScanMethod.COMPSIZE
+            and (
+                result.scan_method is ScanMethod.COMPSIZE
+                or result.is_ntfs
+                and result.scan_method is ScanMethod.NTFS_METADATA
+            )
             else Text("·" * graph_width, style="dim")
         )
         line.append(bar)
@@ -2779,13 +2920,15 @@ class HelpScreen(ModalScreen[None]):
             "?               Show this help\n"
             "q               Quit\n\n"
             "The T column marks directories with D and files with F. File rows "
-            "show logical "
-            "size. On Btrfs, per-file compsize scans run "
-            "after directory scans. File and directory bars share the largest "
-            "measured item as their scale. The file bar compares Disk Usage "
-            "with Uncompressed extent bytes for that file; hover for Disk Usage, "
-            "Uncompressed, and Referenced values. Scans start with the "
-            "current page. Bar lengths can change as larger file results arrive.\n\n"
+            "show logical size. On Btrfs, per-file compsize scans run after "
+            "directory scans. On NTFS, per-file metadata scans also run after "
+            "directory scans and report allocated size, compression, and sparse "
+            "attributes. File and directory bars "
+            "share the largest measured item as their scale. Btrfs file bars "
+            "compare Disk Usage with Uncompressed extent bytes; hover for Disk "
+            "Usage, Uncompressed, and Referenced values. NTFS file bars compare "
+            "allocated and logical sizes. Scans start with the current page. "
+            "Bar lengths can change as larger file results arrive.\n\n"
             "Size sorting keeps directories first. On Btrfs, directories sort by "
             "recursive uncompressed extent size and files by logical size. "
             "Ratio and savings sorts put rows without exact measurements after "
@@ -2793,8 +2936,9 @@ class HelpScreen(ModalScreen[None]):
             "Bars show disk usage (▓) in the text color and savings (▒) "
             "in the theme's success color. On Btrfs, "
             "directory rows show uncompressed extent bytes and file rows show "
-            "logical size. On NTFS, rows show logical size; Stored/Logical "
-            "compares allocated bytes with logical bytes. Flags use C for "
+            "logical size. On NTFS, file rows show logical size and their bars "
+            "and Stored/Logical ratios compare allocated bytes with logical "
+            "bytes. Flags use C for "
             "found compressed data, S for found NTFS sparse files, and ? when "
             "compression status is unknown. If neither C nor ? appears, a "
             "complete scan found no compressed data. NTFS counts appear in the "
@@ -3240,7 +3384,7 @@ class GoToPathScreen(ModalScreen[Path | None]):
 
 
 class ScanDetailsScreen(ModalScreen[None]):
-    """Show the selected directory's scan result and full diagnostics."""
+    """Show the selected row's scan result and full diagnostics."""
 
     BINDINGS: ClassVar[list[Binding]] = [
         Binding("escape", "close", "Close", show=False),
@@ -3730,7 +3874,16 @@ class CompsizerApp(App[None]):
         if filesystem_type != self._current_filesystem_type:
             self._current_filesystem_type = filesystem_type
             self._schedule_row_render()
-        if filesystem_type is None or filesystem_type.casefold() != "btrfs":
+        normalized_filesystem = (
+            filesystem_type.casefold() if filesystem_type is not None else None
+        )
+        supports_file_scans = (
+            isinstance(self.runner, CompsizeRunner) and normalized_filesystem == "btrfs"
+        ) or (
+            isinstance(self.runner, WindowsScanRunner)
+            and normalized_filesystem == "ntfs"
+        )
+        if not supports_file_scans:
             self.model.mark_file_scans_unavailable()
             self._schedule_row_render()
         else:
@@ -3934,11 +4087,18 @@ class CompsizerApp(App[None]):
 
         if (
             view_id != self.model.view_id
-            or not isinstance(self.runner, CompsizeRunner)
             or self._current_filesystem_type is None
-            or self._current_filesystem_type.casefold() != "btrfs"
             or self._shutting_down
         ):
+            return
+        filesystem_type = self._current_filesystem_type.casefold()
+        can_scan_btrfs = (
+            isinstance(self.runner, CompsizeRunner) and filesystem_type == "btrfs"
+        )
+        can_scan_ntfs = (
+            isinstance(self.runner, WindowsScanRunner) and filesystem_type == "ntfs"
+        )
+        if not (can_scan_btrfs or can_scan_ntfs):
             return
         if any(
             record.entry.kind is EntryKind.DIRECTORY
@@ -3981,27 +4141,27 @@ class CompsizerApp(App[None]):
         async with self._file_scan_slots:
             if view_id != self.model.view_id or self._shutting_down:
                 return
-            result = await self.runner.scan(record.entry.path)
+            if isinstance(self.runner, CompsizeRunner):
+                result = await self.runner.scan(record.entry.path)
+            elif isinstance(self.runner, WindowsScanRunner):
+                result = await self.runner.scan_file(record.entry.path)
+            else:
+                return
         if view_id != self.model.view_id or self._shutting_down:
             return
-        try:
-            metadata = record.entry.path.stat(follow_symlinks=False)
-        except OSError as exc:
-            result = ScanResult.error_result(
-                record.entry.path, f"Could not verify file after scanning: {exc}"
-            )
-        else:
-            file_identity = (
-                metadata.st_dev,
-                metadata.st_ino,
-                metadata.st_mtime_ns,
-                metadata.st_ctime_ns,
-            )
-            if file_identity != record.entry.file_identity:
+        if isinstance(self.runner, CompsizeRunner):
+            try:
+                metadata = record.entry.path.stat(follow_symlinks=False)
+            except OSError as exc:
                 result = ScanResult.error_result(
-                    record.entry.path,
-                    "File changed during measurement; refresh to scan it again.",
+                    record.entry.path, f"Could not verify file after scanning: {exc}"
                 )
+            else:
+                if not record.entry.matches_file_identity(metadata):
+                    result = ScanResult.error_result(
+                        record.entry.path,
+                        "File changed during measurement; refresh to scan it again.",
+                    )
         changed = self.model.apply_scan_update(
             ScanJob(0, record.entry.path, view_id, 0),
             result,

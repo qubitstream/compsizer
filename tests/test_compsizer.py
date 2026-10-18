@@ -799,6 +799,40 @@ class NavigationTests(unittest.TestCase):
             self.assertIs(file_entry.kind, EntryKind.FILE)
             self.assertEqual(file_entry.logical_size, len("content"))
 
+    def test_file_identity_validation_detects_metadata_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "file"
+            path.write_text("content", encoding="utf-8")
+            metadata = path.stat(follow_symlinks=False)
+            identity = (
+                metadata.st_dev,
+                metadata.st_ino,
+                metadata.st_mtime_ns,
+                metadata.st_ctime_ns,
+            )
+            entry = DirectoryEntry(
+                path,
+                path.name,
+                EntryKind.FILE,
+                metadata.st_size,
+                identity,
+            )
+            changed_entry = DirectoryEntry(
+                path,
+                path.name,
+                EntryKind.FILE,
+                metadata.st_size,
+                (
+                    metadata.st_dev,
+                    metadata.st_ino,
+                    metadata.st_mtime_ns + 1,
+                    metadata.st_ctime_ns,
+                ),
+            )
+
+            self.assertTrue(entry.matches_file_identity(metadata))
+            self.assertFalse(changed_entry.matches_file_identity(metadata))
+
     def test_windows_enumeration_keeps_volume_mount_directories_browsable(
         self,
     ) -> None:
@@ -1366,6 +1400,69 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
 
                 await pilot.press("escape")
                 self.assertNotIsInstance(app.screen, ScanDetailsScreen)
+
+    async def test_ntfs_file_rows_show_per_file_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            payload = root / "payload.bin"
+            payload.write_bytes(b"fixture")
+            api = FakeWindowsFileApi(
+                "NTFS",
+                {
+                    payload.name: WindowsFileMetadata(
+                        file_identity=(1, b"payload-id"),
+                        logical_size=4096,
+                        allocated_size=2048,
+                        is_directory=False,
+                        is_reparse_point=False,
+                        is_compressed=True,
+                        is_sparse=True,
+                    )
+                },
+            )
+            app = CompsizerApp(root, runner=WindowsScanRunner(api))
+
+            async with app.run_test(size=(110, 30)) as pilot:
+                file_row = None
+                for _ in range(100):
+                    file_row = next(
+                        (
+                            row
+                            for row in app._row_widgets.values()
+                            if row.record.entry.name == payload.name
+                        ),
+                        None,
+                    )
+                    if (
+                        file_row is not None
+                        and file_row.record.result.state is ScanState.COMPLETE
+                    ):
+                        break
+                    await pilot.pause(0.01)
+
+                self.assertIsNotNone(file_row)
+                assert file_row is not None
+                result = file_row.record.result
+                self.assertIs(result.scan_method, ScanMethod.NTFS_METADATA)
+                row_text = file_row.render().plain
+                self.assertIn("50.0%", row_text)
+                self.assertIn("▓", row_text)
+                self.assertEqual(
+                    row_text[-FLAGS_COLUMN_WIDTH:].strip(),
+                    "CS",
+                )
+
+                await pilot.press("home")
+                await pilot.press("i")
+                details_text = app.screen.query_one(
+                    "#scan-details-text", Static
+                ).render()
+                self.assertIn("Allocated size: 2.0 KiB (2048 bytes)", str(details_text))
+                self.assertIn("Logical size: 4.0 KiB (4096 bytes)", str(details_text))
+                self.assertIn(
+                    "NTFS-compressed files: 1; sparse files: 1.",
+                    str(details_text),
+                )
 
     async def test_details_show_filesystem_and_scan_method(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -2193,6 +2290,96 @@ class WindowsScanTests(unittest.IsolatedAsyncioTestCase):
             is_compressed=compressed,
             is_sparse=sparse,
         )
+
+    async def test_ntfs_file_scan_reports_sizes_and_attributes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "payload.bin"
+            path.write_bytes(b"fixture")
+            api = FakeWindowsFileApi(
+                "NTFS",
+                {
+                    path.name: self._metadata(
+                        (1, b"payload-id"),
+                        4096,
+                        2048,
+                        compressed=True,
+                        sparse=True,
+                    )
+                },
+            )
+            runner = WindowsScanRunner(api)
+
+            result = await runner.scan_file(path)
+
+            self.assertIs(result.state, ScanState.COMPLETE)
+            self.assertEqual(result.disk_usage_bytes, 2048)
+            self.assertEqual(result.uncompressed_bytes, 4096)
+            self.assertTrue(result.is_ntfs)
+            self.assertEqual(result.filesystem_type, "NTFS")
+            self.assertIs(result.scan_method, ScanMethod.NTFS_METADATA)
+            self.assertEqual(result.ntfs_compressed_files, 1)
+            self.assertEqual(result.ntfs_sparse_files, 1)
+            self.assertEqual(result.files_scanned, 1)
+            self.assertIs(result.compression_status, CompressionStatus.PRESENT)
+            self.assertEqual(result.ratio, 0.5)
+            await runner.close()
+
+    async def test_ntfs_file_scan_rejects_changes_during_measurement(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "payload.bin"
+            path.write_bytes(b"fixture")
+            initial_metadata = self._metadata(
+                (1, b"payload-id"),
+                4096,
+                2048,
+                compressed=True,
+            )
+            replacement_metadata = self._metadata(
+                (1, b"replacement-id"),
+                4096,
+                2048,
+                compressed=True,
+            )
+
+            class ChangingWindowsFileApi(FakeWindowsFileApi):
+                """Report a replacement file on the verification read."""
+
+                def inspect_path(self, file_path: Path) -> WindowsFileMetadata:
+                    metadata = super().inspect_path(file_path)
+                    if len(self.inspected_names) == 2:
+                        return replacement_metadata
+                    return metadata
+
+            api = ChangingWindowsFileApi("NTFS", {path.name: initial_metadata})
+            runner = WindowsScanRunner(api)
+
+            result = await runner.scan_file(path)
+
+            self.assertIs(result.state, ScanState.ERROR)
+            self.assertIn("File changed during measurement", result.error or "")
+            await runner.close()
+
+    async def test_ntfs_file_scan_skips_reparse_points(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "link.bin"
+            path.write_bytes(b"fixture")
+            api = FakeWindowsFileApi(
+                "NTFS",
+                {
+                    path.name: self._metadata(
+                        None,
+                        reparse=True,
+                    )
+                },
+            )
+            runner = WindowsScanRunner(api)
+
+            result = await runner.scan_file(path)
+
+            self.assertIs(result.state, ScanState.UNAVAILABLE)
+            self.assertTrue(result.is_reparse_point)
+            self.assertEqual(api.filesystem_paths, [])
+            await runner.close()
 
     async def test_ntfs_scan_reports_size_compression_and_sparse_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
