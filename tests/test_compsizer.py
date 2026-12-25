@@ -5,6 +5,7 @@ import shlex
 import tempfile
 import threading
 import unittest
+from collections.abc import Callable
 from contextlib import nullcontext, redirect_stderr
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -14,6 +15,7 @@ from textual.theme import Theme
 from textual.widgets import Input, ListView, Static, Tree
 
 from compsizer import (
+    DEFAULT_CONCURRENCY,
     DIRECTORY_PAGE_SIZE,
     FLAGS_COLUMN_WIDTH,
     LOGGER,
@@ -1051,6 +1053,41 @@ class ErrorRunner:
         """Stop the fake runner."""
 
 
+class FakeCompsizeRunner(CompsizeRunner):
+    """Return Btrfs measurements and hold directory scans until released."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release_directories = asyncio.Event()
+        self.file_calls: list[Path] = []
+        self.active_files = 0
+        self.maximum_active_files = 0
+
+    async def scan(self, path: Path) -> ScanResult:
+        """Measure one path without starting an external process."""
+
+        if path.is_dir():
+            await self.release_directories.wait()
+        else:
+            self.file_calls.append(path)
+            self.active_files += 1
+            self.maximum_active_files = max(
+                self.maximum_active_files, self.active_files
+            )
+            try:
+                await asyncio.sleep(0.001)
+            finally:
+                self.active_files -= 1
+        return ScanResult(
+            path,
+            ScanState.COMPLETE,
+            50,
+            100,
+            100,
+            scan_method=ScanMethod.COMPSIZE,
+        )
+
+
 class AppTests(unittest.IsolatedAsyncioTestCase):
     """Exercise immediate UI loading with a fake compression runner."""
 
@@ -1401,6 +1438,101 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.press("escape")
                 self.assertNotIsInstance(app.screen, ScanDetailsScreen)
 
+    async def _wait_until(
+        self, condition: Callable[[], bool], timeout: float = 15.0
+    ) -> None:
+        """Fail if an application condition does not become true in time."""
+
+        deadline = asyncio.get_running_loop().time() + timeout
+        while not condition():
+            if asyncio.get_running_loop().time() >= deadline:
+                self.fail("The application did not reach the expected state.")
+            await asyncio.sleep(0.01)
+
+    async def test_btrfs_files_are_scanned_when_sorting_changes_the_page(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            (root / "folder").mkdir()
+            for index in range(2 * DIRECTORY_PAGE_SIZE + 30):
+                (root / f"file-{index:03}").write_bytes(b"x")
+            runner = FakeCompsizeRunner()
+            app = CompsizerApp(root, runner=runner)
+
+            def page_records() -> list[DirectoryRecord]:
+                start = app._page_index * DIRECTORY_PAGE_SIZE
+                return app.model.sorted_records()[start : start + DIRECTORY_PAGE_SIZE]
+
+            with patch.object(app, "_filesystem_type_for_path", return_value="btrfs"):
+                async with app.run_test(size=(120, 40)) as pilot:
+                    await self._wait_until(
+                        lambda: (
+                            len(app.model.records) == 2 * DIRECTORY_PAGE_SIZE + 31
+                            and app._current_filesystem_type == "btrfs"
+                            and len(app._row_items) == DIRECTORY_PAGE_SIZE
+                            and not app._row_render_lock.locked()
+                        )
+                    )
+                    await pilot.pause()
+                    app.model.sort_mode = SortMode.RATIO
+                    app.action_next_page()
+                    app.action_next_page()
+                    await self._wait_until(
+                        lambda: (
+                            len(app._row_items) == 31
+                            and not app._row_render_lock.locked()
+                        )
+                    )
+                    await pilot.pause()
+                    self.assertEqual(app._page_index, 2)
+                    self.assertEqual(runner.file_calls, [])
+
+                    runner.release_directories.set()
+                    await self._wait_until(
+                        lambda: (
+                            app._page_index == 0
+                            and all(
+                                record.result.state is ScanState.COMPLETE
+                                for record in page_records()
+                            )
+                        )
+                    )
+
+                    self.assertLessEqual(
+                        runner.maximum_active_files, DEFAULT_CONCURRENCY
+                    )
+                    self.assertEqual(
+                        len(runner.file_calls), len(set(runner.file_calls))
+                    )
+
+    async def test_btrfs_file_change_during_scan_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            payload = root / "payload.bin"
+            payload.write_bytes(b"before")
+
+            class ChangingRunner(FakeCompsizeRunner):
+                """Modify the file while its measurement is active."""
+
+                async def scan(self, path: Path) -> ScanResult:
+                    """Change the file before returning its measurement."""
+
+                    os.utime(path, ns=(1, 1))
+                    return await super().scan(path)
+
+            app = CompsizerApp(root, runner=ChangingRunner())
+            with patch.object(app, "_filesystem_type_for_path", return_value="btrfs"):
+                async with app.run_test(size=(120, 40)):
+                    await self._wait_until(
+                        lambda: any(
+                            record.result.state is ScanState.ERROR
+                            for record in app.model.records.values()
+                        )
+                    )
+                    (record,) = app.model.records.values()
+                    self.assertIn(
+                        "File changed during measurement", record.result.error or ""
+                    )
+
     async def test_ntfs_file_rows_show_per_file_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -1436,6 +1568,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                     if (
                         file_row is not None
                         and file_row.record.result.state is ScanState.COMPLETE
+                        and file_row.size.width > 0
                     ):
                         break
                     await pilot.pause(0.01)

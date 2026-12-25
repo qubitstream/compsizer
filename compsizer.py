@@ -4080,6 +4080,13 @@ class CompsizerApp(App[None]):
                 empty_label.update("No entries available.")
             else:
                 empty_label.update("No child entries.")
+            # Sorting can bring unmeasured files onto the page without a page action.
+            if any(
+                record.entry.kind is EntryKind.FILE
+                and record.result.state is ScanState.PENDING
+                for record in records
+            ):
+                self._schedule_file_scans(self.model.view_id)
             self._update_status()
 
     def _schedule_file_scans(self, view_id: int) -> None:
@@ -4108,6 +4115,7 @@ class CompsizerApp(App[None]):
             return
         start = self._page_index * DIRECTORY_PAGE_SIZE
         page = self.model.sorted_records()[start : start + DIRECTORY_PAGE_SIZE]
+        started_scan = False
         for record in page:
             if record.entry.kind is not EntryKind.FILE:
                 continue
@@ -4127,7 +4135,9 @@ class CompsizerApp(App[None]):
                     file_key, completed
                 )
             )
-        self._schedule_row_render()
+            started_scan = True
+        if started_scan:
+            self._schedule_row_render()
 
     def _file_scan_finished(self, key: str, task: asyncio.Task[Any]) -> None:
         """Remove a completed task without removing a newer task for that path."""
