@@ -35,7 +35,7 @@ from rich.style import Style
 from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult, SuspendNotSupported
-from textual.binding import Binding
+from textual.binding import Binding, BindingType
 from textual.color import Color, ColorParseError
 from textual.containers import Container, Horizontal, Vertical
 from textual.css.query import NoMatches
@@ -79,6 +79,7 @@ SYSTEM_EXECUTABLE_DIRECTORIES: tuple[str, ...] = (
 SYSTEM_EXECUTABLE_PATH = os.pathsep.join(SYSTEM_EXECUTABLE_DIRECTORIES)
 DEFAULT_BAR_SAVINGS_STYLE = "bright_green"
 NAME_COLUMN_WIDTH = 26
+TYPE_COLUMN_WIDTH = 1
 RATIO_COLUMN_WIDTH = 14
 SIZE_COLUMN_WIDTH = 13
 FLAGS_COLUMN_WIDTH = 5
@@ -132,7 +133,7 @@ class CompressionStatus(Enum):
 
 
 class SortMode(Enum):
-    """Available directory row sort criteria."""
+    """Available entry row sort criteria."""
 
     SIZE = "size"
     RATIO = "ratio"
@@ -155,11 +156,26 @@ class EntryKind(Enum):
 
 @dataclass(frozen=True, slots=True)
 class DirectoryEntry:
-    """Represent one navigable filesystem entry."""
+    """Represent one filesystem entry in the current directory."""
 
     path: Path
     name: str
     kind: EntryKind = EntryKind.DIRECTORY
+    logical_size: int | None = None
+    file_identity: tuple[int, int, int, int] | None = None
+
+    def matches_file_identity(self, metadata: os.stat_result) -> bool:
+        """Compare fresh stat data with the identity captured at enumeration."""
+
+        if self.file_identity is None:
+            return False
+        current_identity = (
+            metadata.st_dev,
+            metadata.st_ino,
+            metadata.st_mtime_ns,
+            metadata.st_ctime_ns,
+        )
+        return current_identity == self.file_identity
 
 
 @dataclass(frozen=True, slots=True)
@@ -758,7 +774,7 @@ def _scandir_path(path: Path) -> str:
 
 
 def enumerate_directories(path: Path) -> DirectoryListing:
-    """Enumerate direct child directories without recursing into symlinks.
+    """Enumerate direct child files and directories without following links.
 
     On Windows, directory symlinks are listed so users can browse them. The
     scan runner still treats each reparse point as a scan boundary. This
@@ -775,12 +791,34 @@ def enumerate_directories(path: Path) -> DirectoryListing:
                     is_directory = entry.is_dir(follow_symlinks=False)
                     if not is_directory and os.name == "nt" and entry.is_symlink():
                         is_directory = entry.is_dir()
-                    if not is_directory:
+                    is_file = entry.is_file(follow_symlinks=False)
+                    if not is_directory and not is_file:
                         continue
+                    logical_size: int | None = None
+                    file_identity: tuple[int, int, int, int] | None = None
+                    if is_file:
+                        try:
+                            metadata = entry.stat(follow_symlinks=False)
+                            logical_size = metadata.st_size
+                            file_identity = (
+                                metadata.st_dev,
+                                metadata.st_ino,
+                                metadata.st_mtime_ns,
+                                metadata.st_ctime_ns,
+                            )
+                        except OSError as exc:
+                            warnings.append(
+                                f"Could not read size for {entry.name!r}: {exc}"
+                            )
                     entries.append(
                         DirectoryEntry(
                             path=absolute_child_path(path, entry.name),
                             name=entry.name,
+                            kind=(
+                                EntryKind.DIRECTORY if is_directory else EntryKind.FILE
+                            ),
+                            logical_size=logical_size,
+                            file_identity=file_identity,
                         )
                     )
                 except OSError as exc:
@@ -792,7 +830,12 @@ def enumerate_directories(path: Path) -> DirectoryListing:
         )
 
     entries.sort(
-        key=lambda item: (item.name.casefold(), item.name, path_key(item.path))
+        key=lambda item: (
+            item.kind is EntryKind.FILE,
+            item.name.casefold(),
+            item.name,
+            path_key(item.path),
+        )
     )
     return DirectoryListing(
         path=path,
@@ -1107,14 +1150,14 @@ class DuRunner:
             process.terminate()
         try:
             await asyncio.wait_for(process.communicate(), timeout=1.0)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             if process.returncode is None:
                 process.kill()
             await process.communicate()
 
 
 class WindowsScanRunner:
-    """Measure NTFS directories with read-only metadata APIs on worker threads."""
+    """Measure NTFS files and directories on bounded worker threads."""
 
     def __init__(
         self,
@@ -1129,12 +1172,26 @@ class WindowsScanRunner:
         self._worker_tasks: set[asyncio.Task[ScanResult]] = set()
 
     async def scan(self, path: Path) -> ScanResult:
-        """Select metrics by volume and scan NTFS paths without reading file data."""
+        """Select metrics by volume and scan an NTFS directory."""
+
+        return await self._run_worker(path, self._scan)
+
+    async def scan_file(self, path: Path) -> ScanResult:
+        """Read one NTFS file's sizes and compression attributes."""
+
+        return await self._run_worker(path, self._scan_file)
+
+    async def _run_worker(
+        self,
+        path: Path,
+        operation: Callable[[Path, threading.Event], ScanResult],
+    ) -> ScanResult:
+        """Run one metadata operation in a bounded, cancellable worker."""
 
         await self._scan_slots.acquire()
         cancellation = threading.Event()
         self._cancellation_events.add(cancellation)
-        worker = asyncio.create_task(asyncio.to_thread(self._scan, path, cancellation))
+        worker = asyncio.create_task(asyncio.to_thread(operation, path, cancellation))
         self._worker_tasks.add(worker)
         worker.add_done_callback(
             lambda completed: self._scan_finished(completed, cancellation)
@@ -1209,6 +1266,92 @@ class WindowsScanRunner:
             self._scan_ntfs(path, cancellation),
             filesystem_type=filesystem_type,
             scan_method=ScanMethod.NTFS_METADATA,
+        )
+
+    def _scan_file(self, path: Path, cancellation: threading.Event) -> ScanResult:
+        """Read one file's NTFS sizes and attributes without reading its data."""
+
+        if cancellation.is_set():
+            return ScanResult.error_result(path, "The file scan was canceled.")
+        try:
+            metadata = self.file_api.inspect_path(path)
+        except OSError as exc:
+            return ScanResult.error_result(path, f"Could not inspect {path}: {exc}")
+        if metadata.is_reparse_point:
+            return ScanResult(
+                path=path,
+                state=ScanState.UNAVAILABLE,
+                warning="Skipped this file reparse point.",
+                is_reparse_point=True,
+            )
+        if metadata.is_directory:
+            return ScanResult.error_result(
+                path, f"File scan target is not a file: {path}"
+            )
+        if metadata.file_identity is None:
+            return ScanResult.error_result(
+                path, f"Windows did not return a file identity for {path}"
+            )
+        if cancellation.is_set():
+            return ScanResult.error_result(path, "The file scan was canceled.")
+        try:
+            filesystem_type = self.file_api.filesystem_type(path)
+        except OSError as exc:
+            return ScanResult.error_result(
+                path, f"Could not identify the filesystem for {path}: {exc}"
+            )
+        if filesystem_type.casefold() != "ntfs":
+            filesystem_label = filesystem_type or "an unknown filesystem"
+            return ScanResult(
+                path=path,
+                state=ScanState.UNAVAILABLE,
+                warning=(
+                    f"Per-file measurements are unavailable on {filesystem_label}."
+                ),
+                filesystem_type=filesystem_type,
+            )
+        if cancellation.is_set():
+            return ScanResult.error_result(path, "The file scan was canceled.")
+        try:
+            verified_metadata = self.file_api.inspect_path(path)
+        except OSError as exc:
+            return replace(
+                ScanResult.error_result(
+                    path, f"Could not verify file after scanning: {exc}"
+                ),
+                is_ntfs=True,
+                filesystem_type=filesystem_type,
+                scan_method=ScanMethod.NTFS_METADATA,
+            )
+        if verified_metadata != metadata:
+            return replace(
+                ScanResult.error_result(
+                    path,
+                    "File changed during measurement; refresh to scan it again.",
+                ),
+                is_ntfs=True,
+                filesystem_type=filesystem_type,
+                scan_method=ScanMethod.NTFS_METADATA,
+            )
+        if cancellation.is_set():
+            return ScanResult.error_result(path, "The file scan was canceled.")
+        compression_status = (
+            CompressionStatus.PRESENT
+            if metadata.is_compressed
+            else CompressionStatus.ABSENT
+        )
+        return ScanResult(
+            path=path,
+            state=ScanState.COMPLETE,
+            disk_usage_bytes=metadata.allocated_size,
+            uncompressed_bytes=metadata.logical_size,
+            is_ntfs=True,
+            ntfs_compressed_files=int(metadata.is_compressed),
+            ntfs_sparse_files=int(metadata.is_sparse),
+            filesystem_type=filesystem_type,
+            scan_method=ScanMethod.NTFS_METADATA,
+            compression_status=compression_status,
+            files_scanned=1,
         )
 
     def _scan_ntfs(
@@ -1752,7 +1895,7 @@ class CompsizeRunner:
             process.terminate()
         try:
             await asyncio.wait_for(process.communicate(), timeout=1.0)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             if process.returncode is None:
                 process.kill()
             await process.communicate()
@@ -1818,6 +1961,11 @@ def sort_records(
         identity = path_key(record.entry.path)
         if mode is SortMode.NAME:
             return (0, name_key, "", identity)
+        file_size = record.entry.logical_size
+        if mode is SortMode.SIZE and record.entry.kind is EntryKind.FILE:
+            if file_size is not None:
+                return (0, -file_size, name_key, identity)
+            return (3, record.ordinal, name_key, identity)
         if (
             mode is SortMode.SIZE
             and result.state is ScanState.COMPLETE
@@ -1835,11 +1983,14 @@ def sort_records(
                 return (0, -savings, name_key, identity)
         return (3, record.ordinal, name_key, identity)
 
-    return sorted(records, key=key)
+    return sorted(
+        records,
+        key=lambda record: (record.entry.kind is EntryKind.FILE, key(record)),
+    )
 
 
 class BrowserModel:
-    """Hold navigation, selection, cache, and current directory row state."""
+    """Hold navigation, selection, cache, and current entry row state."""
 
     def __init__(self, initial_path: Path, cache: ResultCache) -> None:
         self.cache = cache
@@ -1904,6 +2055,36 @@ class BrowserModel:
 
         return sort_records(self.records.values(), self.sort_mode)
 
+    def mark_file_scans_unavailable(self) -> None:
+        """Mark file measurements unavailable for this filesystem."""
+
+        for key, record in tuple(self.records.items()):
+            if record.entry.kind is not EntryKind.FILE:
+                continue
+            if record.result.state is not ScanState.PENDING:
+                continue
+            self._state_counts[record.result.state] -= 1
+            result = ScanResult.unavailable_result(
+                record.entry.path,
+                "Per-file measurements are unavailable on this filesystem.",
+            )
+            self._state_counts[result.state] += 1
+            self.records[key] = DirectoryRecord(record.entry, result, record.ordinal)
+
+    def start_file_scan(self, path: Path) -> DirectoryRecord | None:
+        """Mark a current file row as running and return its record."""
+
+        key = path_key(path)
+        record = self.records.get(key)
+        if record is None or record.entry.kind is not EntryKind.FILE:
+            return None
+        self._state_counts[record.result.state] -= 1
+        result = ScanResult.running(path)
+        self._state_counts[result.state] += 1
+        updated = DirectoryRecord(record.entry, result, record.ordinal)
+        self.records[key] = updated
+        return updated
+
     def select(self, path: Path | None) -> None:
         """Select a current row by path identity."""
 
@@ -1934,10 +2115,17 @@ class BrowserModel:
         target_index = max(0, min(len(ordered) - 1, current_index + delta))
         self.select(ordered[target_index].entry.path)
 
-    def apply_scan_update(self, job: ScanJob, result: ScanResult) -> bool:
-        """Cache a result and apply it only if it belongs to the current view."""
+    def apply_scan_update(
+        self,
+        job: ScanJob,
+        result: ScanResult,
+        *,
+        cache_result: bool = True,
+    ) -> bool:
+        """Apply a scan result, optionally retaining it in the path cache."""
 
-        self.cache.put(result)
+        if cache_result:
+            self.cache.put(result)
         if job.view_id != self.view_id:
             return False
         key = path_key(result.path)
@@ -1972,6 +2160,8 @@ class BrowserModel:
         offscreen_start = len(ordered)
         requests: list[ScanRequest] = []
         for index, record in enumerate(ordered):
+            if record.entry.kind is EntryKind.FILE:
+                continue
             if record.result.state in {
                 ScanState.COMPLETE,
                 ScanState.ERROR,
@@ -2395,10 +2585,14 @@ def render_bar(
 
 
 def _directory_graph_width(width: int) -> int:
-    """Return the flexible graph width used by directory rows and headers."""
+    """Return the flexible graph width used by entry rows and headers."""
 
     column_widths = (
-        NAME_COLUMN_WIDTH + RATIO_COLUMN_WIDTH + SIZE_COLUMN_WIDTH + FLAGS_COLUMN_WIDTH
+        NAME_COLUMN_WIDTH
+        + TYPE_COLUMN_WIDTH
+        + RATIO_COLUMN_WIDTH
+        + SIZE_COLUMN_WIDTH
+        + FLAGS_COLUMN_WIDTH
     )
     minimum_width = column_widths + 6
     fixed_width = column_widths + 5
@@ -2406,7 +2600,7 @@ def _directory_graph_width(width: int) -> int:
 
 
 class DirectoryColumnHeader(Static):
-    """Render column labels using the same flexible width as directory rows."""
+    """Render column labels using the same flexible width as entry rows."""
 
     def __init__(self, ratio_label: str, size_label: str) -> None:
         super().__init__(markup=False, id="column-label")
@@ -2414,13 +2608,15 @@ class DirectoryColumnHeader(Static):
         self.size_label: str = size_label
 
     def text_for_width(self, width: int) -> Text:
-        """Build labels aligned to a directory row of the given width."""
+        """Build labels aligned to an entry row of the given width."""
 
         graph_width = _directory_graph_width(width)
         bar_label = _take_cells("Bar", graph_width)
 
         header = Text()
-        header.append(pad_right("Directory", NAME_COLUMN_WIDTH))
+        header.append(pad_right("Entry", NAME_COLUMN_WIDTH))
+        header.append(" ")
+        header.append(pad_right("T", TYPE_COLUMN_WIDTH))
         header.append(" ")
         header.append(pad_right(bar_label, graph_width))
         header.append(" ")
@@ -2443,7 +2639,7 @@ class DirectoryColumnHeader(Static):
 
 
 class DirectoryRow(Static):
-    """Render one directory record with responsive columns."""
+    """Render one filesystem entry with responsive columns."""
 
     def __init__(
         self,
@@ -2455,16 +2651,45 @@ class DirectoryRow(Static):
         self.record: DirectoryRecord = record
         self.bar_scales: BarScales = bar_scales
         self.filesystem_badge: str | None = filesystem_badge
-        self.tooltip = self._tooltip_text(record.result)
+        self.tooltip = self._tooltip_text(record.result, record.entry)
 
     @staticmethod
-    def _tooltip_text(result: ScanResult) -> str | None:
-        """Combine errors, warnings, and filesystem-specific row details."""
+    def _tooltip_text(
+        result: ScanResult,
+        entry: DirectoryEntry | None = None,
+    ) -> str | None:
+        """Combine file sizes, errors, warnings, and filesystem details."""
 
         details = [result.error] if result.error else []
+        if entry is not None and entry.kind is EntryKind.FILE:
+            logical_size = (
+                result.uncompressed_bytes
+                if result.is_ntfs and result.state is ScanState.COMPLETE
+                else entry.logical_size
+            )
+            details.append(f"Logical size: {format_bytes(logical_size)}")
+            if result.scan_method is ScanMethod.COMPSIZE:
+                details.extend(
+                    (
+                        f"Disk Usage: {format_bytes(result.disk_usage_bytes)}",
+                        f"Uncompressed: {format_bytes(result.uncompressed_bytes)}",
+                        f"Referenced: {format_bytes(result.referenced_bytes)}",
+                    )
+                )
+            elif result.is_ntfs:
+                details.append(
+                    f"Allocated size: {format_bytes(result.disk_usage_bytes)}"
+                )
+                details.append(f"Stored/logical ratio: {format_ratio(result.ratio)}")
+                if result.compression_status is CompressionStatus.PRESENT:
+                    details.append("NTFS compression: found")
+                elif result.compression_status is CompressionStatus.ABSENT:
+                    details.append("NTFS compression: not found")
+                if result.ntfs_sparse_files:
+                    details.append("NTFS sparse file")
         if result.warning and (result.is_ntfs or not result.error):
             details.append(result.warning)
-        if result.ntfs_summary:
+        if result.ntfs_summary and (entry is None or entry.kind is not EntryKind.FILE):
             details.append(result.ntfs_summary)
         return " ".join(item for item in details if item) or None
 
@@ -2479,7 +2704,7 @@ class DirectoryRow(Static):
         self.record = record
         self.bar_scales = bar_scales
         self.filesystem_badge = filesystem_badge
-        self.tooltip = self._tooltip_text(record.result)
+        self.tooltip = self._tooltip_text(record.result, record.entry)
         self.refresh()
 
     def on_resize(self, _event: events.Resize) -> None:
@@ -2490,8 +2715,10 @@ class DirectoryRow(Static):
     def render(self) -> Text:
         """Build a row using fixed data columns and a flexible graph."""
 
-        graph_width = _directory_graph_width(self.size.width)
         result = self.record.result
+        if self.record.entry.kind is EntryKind.FILE:
+            return self._render_file_row(result)
+        graph_width = _directory_graph_width(self.size.width)
         name = self.record.entry.name
         if self.filesystem_badge:
             name = f"{name} [{self.filesystem_badge}]"
@@ -2520,6 +2747,8 @@ class DirectoryRow(Static):
 
         line = Text()
         line.append(pad_right(name, NAME_COLUMN_WIDTH))
+        line.append(" ")
+        line.append(pad_right("D", TYPE_COLUMN_WIDTH))
         line.append(" ")
         line.append(
             render_bar(
@@ -2551,6 +2780,64 @@ class DirectoryRow(Static):
                 ratio_start,
                 size_start,
             )
+        return line
+
+    def _render_file_row(self, result: ScanResult) -> Text:
+        """Render a file's logical size and filesystem-specific measurements."""
+
+        entry = self.record.entry
+        graph_width = _directory_graph_width(self.size.width)
+        name = truncate_middle(entry.name, NAME_COLUMN_WIDTH)
+        disk_size = (
+            format_ratio(result.ratio)
+            if result.is_ntfs
+            else format_bytes(result.disk_usage_bytes)
+        )
+        logical_size = format_bytes(
+            result.uncompressed_bytes
+            if result.is_ntfs and result.state is ScanState.COMPLETE
+            else entry.logical_size
+        )
+        if result.state is ScanState.PENDING:
+            disk_size = "pending"
+        elif result.state is ScanState.RUNNING:
+            disk_size = "scanning"
+        elif result.state is ScanState.ERROR:
+            disk_size = "error"
+        elif result.state is ScanState.UNAVAILABLE:
+            disk_size = "—"
+        if result.is_estimate and result.disk_usage_bytes is not None:
+            disk_size = f"~{disk_size}"
+        line = Text()
+        line.append(pad_right(name, NAME_COLUMN_WIDTH))
+        line.append(" ")
+        line.append(pad_right("F", TYPE_COLUMN_WIDTH))
+        line.append(" ")
+        theme_styles: ThemeStyles | None = None
+        if self.is_attached and isinstance(self.app, CompsizerApp):
+            theme_styles = self.app._theme_styles_for_rows()
+        bar = (
+            render_bar(
+                result,
+                self.bar_scales.maximum_for(result),
+                graph_width,
+                theme_styles=theme_styles,
+            )
+            if result.state is ScanState.COMPLETE
+            and (
+                result.scan_method is ScanMethod.COMPSIZE
+                or result.is_ntfs
+                and result.scan_method is ScanMethod.NTFS_METADATA
+            )
+            else Text("·" * graph_width, style="dim")
+        )
+        line.append(bar)
+        line.append(" ")
+        line.append(pad_left(disk_size, RATIO_COLUMN_WIDTH))
+        line.append(" ")
+        line.append(pad_left(logical_size, SIZE_COLUMN_WIDTH))
+        line.append(" ")
+        line.append(pad_right(self._flags_text(result), FLAGS_COLUMN_WIDTH))
         return line
 
     @staticmethod
@@ -2589,7 +2876,7 @@ class DirectoryListView(ListView):
 class HelpScreen(ModalScreen[None]):
     """Show keyboard and data-semantics help over the browser."""
 
-    BINDINGS: ClassVar[list[Binding]] = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "close", "Close", show=False),
         Binding("?", "close", "Close", show=False),
     ]
@@ -2620,7 +2907,7 @@ class HelpScreen(ModalScreen[None]):
             "Compsizer controls\n\n"
             "Up/Down, j/k   Move selection\n"
             "Home/End        Select first/last row on page\n"
-            "PageUp/Down     Change directory page\n"
+            "PageUp/Down     Change entry page\n"
             "Enter, l        Open selected directory\n"
             "Backspace, h    Open parent directory\n"
             "Tab             Change pane\n"
@@ -2632,12 +2919,26 @@ class HelpScreen(ModalScreen[None]):
             "a               Show About and license\n"
             "?               Show this help\n"
             "q               Quit\n\n"
-            "Bars show allocated usage (▓) in the text color and savings (▒) "
+            "The T column marks directories with D and files with F. File rows "
+            "show logical size. On Btrfs, per-file compsize scans run after "
+            "directory scans. On NTFS, per-file metadata scans also run after "
+            "directory scans and report allocated size, compression, and sparse "
+            "attributes. File and directory bars "
+            "share the largest measured item as their scale. Btrfs file bars "
+            "compare Disk Usage with Uncompressed extent bytes; hover for Disk "
+            "Usage, Uncompressed, and Referenced values. NTFS file bars compare "
+            "allocated and logical sizes. Scans start with the current page. "
+            "Bar lengths can change as larger file results arrive.\n\n"
+            "Size sorting keeps directories first. On Btrfs, directories sort by "
+            "recursive uncompressed extent size and files by logical size. "
+            "Ratio and savings sorts put rows without exact measurements after "
+            "measured rows.\n\n"
+            "Bars show disk usage (▓) in the text color and savings (▒) "
             "in the theme's success color. On Btrfs, "
-            "the size column "
-            "shows uncompressed "
-            "extent bytes. On NTFS, it shows logical size; Stored/Logical "
-            "compares allocated bytes with logical bytes. Flags use C for "
+            "directory rows show uncompressed extent bytes and file rows show "
+            "logical size. On NTFS, file rows show logical size and their bars "
+            "and Stored/Logical ratios compare allocated bytes with logical "
+            "bytes. Flags use C for "
             "found compressed data, S for found NTFS sparse files, and ? when "
             "compression status is unknown. If neither C nor ? appears, a "
             "complete scan found no compressed data. NTFS counts appear in the "
@@ -2664,7 +2965,7 @@ class HelpScreen(ModalScreen[None]):
 class AboutScreen(ModalScreen[None]):
     """Show Compsizer's copyright and license information."""
 
-    BINDINGS: ClassVar[list[Binding]] = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "close", "Close", show=False),
     ]
 
@@ -2709,7 +3010,7 @@ class AboutScreen(ModalScreen[None]):
 class PathPromptInput(Input):
     """Route arrow keys from the focused path field to its suggestions."""
 
-    BINDINGS: ClassVar[list[Binding]] = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("up", "suggestion_up", "Previous suggestion", show=False),
         Binding("down", "suggestion_down", "Next suggestion", show=False),
     ]
@@ -2738,7 +3039,7 @@ class PathSuggestionItem(ListItem):
 class GoToPathScreen(ModalScreen[Path | None]):
     """Prompt for a directory path and suggest matching child directories."""
 
-    BINDINGS: ClassVar[list[Binding]] = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "cancel", "Cancel", show=False, priority=True),
         Binding("tab", "accept_suggestion", "Complete", show=False, priority=True),
     ]
@@ -3083,9 +3384,9 @@ class GoToPathScreen(ModalScreen[Path | None]):
 
 
 class ScanDetailsScreen(ModalScreen[None]):
-    """Show the selected directory's scan result and full diagnostics."""
+    """Show the selected row's scan result and full diagnostics."""
 
-    BINDINGS: ClassVar[list[Binding]] = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "close", "Close", show=False),
         Binding("i", "close", "Close", show=False),
     ]
@@ -3212,7 +3513,7 @@ class ScanDetailsScreen(ModalScreen[None]):
 class ElevatedScanPrompt(ModalScreen[bool]):
     """Ask whether to authorize elevated ``compsize`` scans."""
 
-    BINDINGS: ClassVar[list[Binding]] = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("y", "authorize", "Authorize", show=False),
         Binding("enter", "authorize", "Authorize", show=False, priority=True),
         Binding("n", "decline", "Continue without", show=False),
@@ -3337,7 +3638,7 @@ class CompsizerApp(App[None]):
 
     TITLE = "compsizer"
     CSS = APP_CSS
-    BINDINGS: ClassVar[list[Binding]] = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("q", "quit_app", "Quit"),
         Binding("pageup", "previous_page", "Previous page", priority=True),
         Binding("pagedown", "next_page", "Next page", priority=True),
@@ -3401,6 +3702,8 @@ class CompsizerApp(App[None]):
         self._row_styles: ThemeStyles | None = None
         self._scan_priority_task: asyncio.Task[Any] | None = None
         self._scan_priority_pending = False
+        self._file_scan_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._file_scan_slots = asyncio.Semaphore(DEFAULT_CONCURRENCY)
         self._startup_notices: list[str] = []
         self._ui_ready = False
         self._shutting_down = False
@@ -3424,7 +3727,7 @@ class CompsizerApp(App[None]):
                     ratio_label = "Stored/Logical"
                     size_label = "Logical Size"
                 else:
-                    ratio_label = "Ratio/Used"
+                    ratio_label = "Used/Ratio"
                     size_label = "Size"
                 yield DirectoryColumnHeader(ratio_label, size_label)
                 yield DirectoryListView(id="directory-list")
@@ -3517,6 +3820,9 @@ class CompsizerApp(App[None]):
             return
         if self._view_load_task is not None and not self._view_load_task.done():
             self._view_load_task.cancel()
+        for task in tuple(self._file_scan_tasks.values()):
+            task.cancel()
+        self._file_scan_tasks.clear()
         view_id = self.model.begin_view(path, refresh=refresh)
         self._page_index = 0
         self._bar_scales = BarScales(0, 0)
@@ -3568,6 +3874,20 @@ class CompsizerApp(App[None]):
         if filesystem_type != self._current_filesystem_type:
             self._current_filesystem_type = filesystem_type
             self._schedule_row_render()
+        normalized_filesystem = (
+            filesystem_type.casefold() if filesystem_type is not None else None
+        )
+        supports_file_scans = (
+            isinstance(self.runner, CompsizeRunner) and normalized_filesystem == "btrfs"
+        ) or (
+            isinstance(self.runner, WindowsScanRunner)
+            and normalized_filesystem == "ntfs"
+        )
+        if not supports_file_scans:
+            self.model.mark_file_scans_unavailable()
+            self._schedule_row_render()
+        else:
+            self._schedule_file_scans(view_id)
 
     def _filesystem_type_for_path(self, path: Path) -> str | None:
         """Read the filesystem type for the active platform and scanner."""
@@ -3591,6 +3911,7 @@ class CompsizerApp(App[None]):
         if changed:
             self._bar_scales = self._bar_scales.include(result)
             self._schedule_row_render()
+        self._schedule_file_scans(job.view_id)
         self._update_status()
 
     async def _authorize_elevated_scans(self, command: Sequence[str]) -> bool:
@@ -3632,7 +3953,7 @@ class CompsizerApp(App[None]):
                         process.terminate()
                     try:
                         await asyncio.wait_for(process.wait(), timeout=1.0)
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         if process.returncode is None:
                             process.kill()
                         await process.wait()
@@ -3756,9 +4077,109 @@ class CompsizerApp(App[None]):
             if records:
                 empty_label.update("")
             elif self.model.listing_error:
-                empty_label.update("No directories available.")
+                empty_label.update("No entries available.")
             else:
-                empty_label.update("No child directories.")
+                empty_label.update("No child entries.")
+            # Sorting can bring unmeasured files onto the page without a page action.
+            if any(
+                record.entry.kind is EntryKind.FILE
+                and record.result.state is ScanState.PENDING
+                for record in records
+            ):
+                self._schedule_file_scans(self.model.view_id)
+            self._update_status()
+
+    def _schedule_file_scans(self, view_id: int) -> None:
+        """Queue visible file measurements after directory scans finish."""
+
+        if (
+            view_id != self.model.view_id
+            or self._current_filesystem_type is None
+            or self._shutting_down
+        ):
+            return
+        filesystem_type = self._current_filesystem_type.casefold()
+        can_scan_btrfs = (
+            isinstance(self.runner, CompsizeRunner) and filesystem_type == "btrfs"
+        )
+        can_scan_ntfs = (
+            isinstance(self.runner, WindowsScanRunner) and filesystem_type == "ntfs"
+        )
+        if not (can_scan_btrfs or can_scan_ntfs):
+            return
+        if any(
+            record.entry.kind is EntryKind.DIRECTORY
+            and record.result.state in {ScanState.PENDING, ScanState.RUNNING}
+            for record in self.model.records.values()
+        ):
+            return
+        start = self._page_index * DIRECTORY_PAGE_SIZE
+        page = self.model.sorted_records()[start : start + DIRECTORY_PAGE_SIZE]
+        started_scan = False
+        for record in page:
+            if record.entry.kind is not EntryKind.FILE:
+                continue
+            key = path_key(record.entry.path)
+            if (
+                record.result.state is not ScanState.PENDING
+                or key in self._file_scan_tasks
+            ):
+                continue
+            running_record = self.model.start_file_scan(record.entry.path)
+            if running_record is None:
+                continue
+            task = self._track(self._scan_file(view_id, running_record))
+            self._file_scan_tasks[key] = task
+            task.add_done_callback(
+                lambda completed, file_key=key: self._file_scan_finished(
+                    file_key, completed
+                )
+            )
+            started_scan = True
+        if started_scan:
+            self._schedule_row_render()
+
+    def _file_scan_finished(self, key: str, task: asyncio.Task[Any]) -> None:
+        """Remove a completed task without removing a newer task for that path."""
+
+        if self._file_scan_tasks.get(key) is task:
+            self._file_scan_tasks.pop(key)
+
+    async def _scan_file(self, view_id: int, record: DirectoryRecord) -> None:
+        """Measure one visible file without blocking directory navigation."""
+
+        async with self._file_scan_slots:
+            if view_id != self.model.view_id or self._shutting_down:
+                return
+            if isinstance(self.runner, CompsizeRunner):
+                result = await self.runner.scan(record.entry.path)
+            elif isinstance(self.runner, WindowsScanRunner):
+                result = await self.runner.scan_file(record.entry.path)
+            else:
+                return
+        if view_id != self.model.view_id or self._shutting_down:
+            return
+        if isinstance(self.runner, CompsizeRunner):
+            try:
+                metadata = record.entry.path.stat(follow_symlinks=False)
+            except OSError as exc:
+                result = ScanResult.error_result(
+                    record.entry.path, f"Could not verify file after scanning: {exc}"
+                )
+            else:
+                if not record.entry.matches_file_identity(metadata):
+                    result = ScanResult.error_result(
+                        record.entry.path,
+                        "File changed during measurement; refresh to scan it again.",
+                    )
+        changed = self.model.apply_scan_update(
+            ScanJob(0, record.entry.path, view_id, 0),
+            result,
+            cache_result=False,
+        )
+        if changed:
+            self._bar_scales = self._bar_scales.include(result)
+            self._schedule_row_render()
             self._update_status()
 
     def _filesystem_badge(self, record: DirectoryRecord) -> str | None:
@@ -3928,6 +4349,7 @@ class CompsizerApp(App[None]):
             f"pending {counts[ScanState.PENDING]}",
             f"errors {counts[ScanState.ERROR]}",
             f"page {self._page_index + 1}/{page_count}",
+            f"{len(self.model.records)} entries",
         ]
         if counts[ScanState.UNAVAILABLE]:
             parts.append(f"unavailable {counts[ScanState.UNAVAILABLE]}")
@@ -4018,21 +4440,24 @@ class CompsizerApp(App[None]):
                 )
                 return
             node.remove_children()
-            entries = listing.entries[:TREE_CHILD_LIMIT]
+            directories = tuple(
+                entry for entry in listing.entries if entry.kind is EntryKind.DIRECTORY
+            )
+            entries = directories[:TREE_CHILD_LIMIT]
             for entry in entries:
                 node.add(self._tree_label(entry.path), entry.path, allow_expand=True)
-            omitted = len(listing.entries) - len(entries)
+            omitted = len(directories) - len(entries)
             if omitted:
                 node.add(
                     Text(
-                        f"{omitted} more; use directory pages",
+                        f"{omitted} more; use list pages",
                         no_wrap=True,
                         overflow="ellipsis",
                     ),
                     None,
                     allow_expand=False,
                 )
-            node.allow_expand = bool(listing.entries)
+            node.allow_expand = bool(directories)
             self._tree_loaded.add(key)
         finally:
             if self._tree_loading.get(key) == generation:
@@ -4111,21 +4536,21 @@ class CompsizerApp(App[None]):
         self.exit()
 
     def action_previous_page(self) -> None:
-        """Show the previous page of directory rows."""
+        """Show the previous page of entries."""
 
         if isinstance(self.focused, Input):
             return
         self._change_page(-1)
 
     def action_next_page(self) -> None:
-        """Show the next page of directory rows."""
+        """Show the next page of entries."""
 
         if isinstance(self.focused, Input):
             return
         self._change_page(1)
 
     def _change_page(self, delta: int) -> None:
-        """Change pages and select the first row on the new page."""
+        """Change pages and select the first entry on the new page."""
 
         if self._shutting_down or not self._ui_ready:
             return
@@ -4138,6 +4563,7 @@ class CompsizerApp(App[None]):
         if target_page == self._page_index:
             return
         self._page_index = target_page
+        self._schedule_file_scans(self.model.view_id)
         page_start = target_page * DIRECTORY_PAGE_SIZE
         self.model.select(records[page_start].entry.path)
         self._schedule_row_render()
@@ -4189,9 +4615,13 @@ class CompsizerApp(App[None]):
     def action_open_selected(self) -> None:
         """Open the selected tree or directory-list path."""
 
-        path = self._focused_tree_path() or self.model.selected_path
-        if path is not None:
-            self._navigate_to(path)
+        tree_path = self._focused_tree_path()
+        if tree_path is not None:
+            self._navigate_to(tree_path)
+        elif self.model.selected_path is not None:
+            record = self.model.records.get(path_key(self.model.selected_path))
+            if record is not None and record.entry.kind is EntryKind.DIRECTORY:
+                self._navigate_to(record.entry.path)
 
     def action_go_parent(self) -> None:
         """Open the parent directory unless already at the filesystem root."""
@@ -4204,6 +4634,7 @@ class CompsizerApp(App[None]):
         """Cycle through the available row sorting modes."""
 
         self.model.sort_mode = self.model.sort_mode.toggled()
+        self._schedule_file_scans(self.model.view_id)
         self._update_path_label()
         self._schedule_row_render()
         self._track(
@@ -4263,7 +4694,7 @@ class CompsizerApp(App[None]):
         self.push_screen(AboutScreen())
 
     def action_show_details(self) -> None:
-        """Show full details for the selected directory scan."""
+        """Show full details for the selected entry's measurements."""
 
         selected_path = self.model.selected_path
         record = (
@@ -4272,7 +4703,7 @@ class CompsizerApp(App[None]):
             else None
         )
         if record is None:
-            self._update_status("Select a directory row to show its details.")
+            self._update_status("Select an entry to show its details.")
             return
         self.push_screen(ScanDetailsScreen(record))
 

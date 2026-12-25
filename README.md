@@ -1,16 +1,17 @@
 # Compsizer
 
-Find which folders use disk space without waiting for a full scan. Compsizer is
-a keyboard-driven terminal browser for Linux Btrfs and Windows NTFS. Folder
-names appear first; size results fill in as scans finish.
+Browse folders and see their size statistics without waiting for full scans.
+Compsizer is a keyboard-driven terminal browser for Linux Btrfs and Windows
+NTFS. Entry names appear first; size results fill in as scans finish.
 
-![Compsizer Btrfs compression results](doc/compsizer.png)
+![Compsizer Btrfs demo with synthetic file and directory measurements](doc/compsizer.png)
 
 ## Why use it?
 
 - **Keep browsing while it scans.** Compsizer measures folders in the
-  background and shows results as they arrive.
-- **See compression at a glance.** Size bars show allocated space and savings.
+  background and shows results as they arrive. On Btrfs and NTFS, it then
+  measures files on the current page.
+- **See compression at a glance.** Size bars show disk usage and savings.
   Btrfs scans show compression data; NTFS scans compare logical size with
   allocated space and flag compressed or sparse files.
 - **Jump straight to a folder.** Enter an absolute or relative path, or find a
@@ -27,9 +28,9 @@ names appear first; size results fill in as scans finish.
   scan needs more permission, Compsizer asks before running `compsize` with
   `sudo`; the app itself never runs as root. If you decline, GNU `du` from
   coreutils is needed for estimates.
-- **Windows:** Windows 10 or newer. NTFS volumes provide size data; other
-  filesystems can be browsed without size data. The standard Command Prompt
-  (`cmd.exe`) is supported.
+- **Windows:** Windows 10 or newer. NTFS volumes provide compression data;
+  other filesystems can be browsed without compression measurements. The
+  standard Command Prompt (`cmd.exe`) is supported.
 
 ## Run it
 
@@ -63,14 +64,14 @@ Log files may include full filesystem paths.
 
 | Key                      | Action                                                             |
 | ------------------------ | ------------------------------------------------------------------ |
-| `Up` / `Down`, `j` / `k` | Select a folder                                                    |
+| `Up` / `Down`, `j` / `k` | Select a folder or file                                            |
 | `Enter` or `l`           | Open the selected folder                                           |
 | `Backspace` or `h`       | Go to the parent folder                                            |
-| `Home` / `End`           | Go to the first or last folder on the page                         |
-| `PageUp` / `PageDown`    | Change directory pages                                             |
+| `Home` / `End`           | Go to the first or last entry on the page                          |
+| `PageUp` / `PageDown`    | Change entry pages                                                 |
 | `Tab`                    | Switch panes; in the path prompt, complete the selected suggestion |
 | `g`                      | Enter a path or search up to 100 child folders                     |
-| `i`                      | Show details for the selected folder                               |
+| `i`                      | Show details for the selected entry                                |
 | `a`                      | Show About and license                                             |
 | `s`                      | Change sorting: size, ratio, savings, or name                      |
 | `r`                      | Refresh the current folder and its measurements                    |
@@ -86,18 +87,23 @@ its child folders, for example `\\server\share\`.
 
 ## Read the results
 
-- On Btrfs, `compsize` reports uncompressed extent sizes. A `~` marks a `du`
-  estimate instead of an exact Btrfs measurement.
-- On NTFS, `Logical Size` is the file's logical size. `Stored/Logical` compares
-  allocated space with logical size; sparse files can affect this ratio.
+- The `T` column shows `D` for directories and `F` for files.
+- On Btrfs, directory rows show recursive uncompressed extent sizes. File
+  rows show logical sizes; per-file `compsize` statistics run in the background
+  and appear in file details. A `~` marks a `du` estimate instead of an exact
+  Btrfs measurement.
+- On NTFS, file rows show logical size. Their bars and `Stored/Logical` ratios
+  compare allocated space with logical size. File details show allocated size
+  and compressed or sparse attributes.
 - The flags are `C` for compressed data found, `S` for sparse NTFS files, and
   `?` when compression status is unknown. Press `i` for scan details.
 
 ## Limitations
 
-- Compsizer lists folders, not individual files.
+- Compsizer lists direct child files and folders. Folder measurements cover
+  their recursive subtrees.
 - Exact compression data is available for Btrfs on Linux and NTFS on Windows.
-  Other Windows filesystems remain browsable but have no size measurements.
+  Other Windows filesystems remain browsable without compression measurements.
 - `du` results are estimates, not Btrfs extent statistics. Btrfs folders can
   share extents, so their measurements may overlap and should not be added as a
   unique total.

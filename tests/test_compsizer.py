@@ -5,6 +5,7 @@ import shlex
 import tempfile
 import threading
 import unittest
+from collections.abc import Callable
 from contextlib import nullcontext, redirect_stderr
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -14,6 +15,7 @@ from textual.theme import Theme
 from textual.widgets import Input, ListView, Static, Tree
 
 from compsizer import (
+    DEFAULT_CONCURRENCY,
     DIRECTORY_PAGE_SIZE,
     FLAGS_COLUMN_WIDTH,
     LOGGER,
@@ -21,6 +23,7 @@ from compsizer import (
     RATIO_COLUMN_WIDTH,
     SIZE_COLUMN_WIDTH,
     TREE_CHILD_LIMIT,
+    TYPE_COLUMN_WIDTH,
     BarScales,
     BrowserModel,
     CompressionStatus,
@@ -503,6 +506,27 @@ class SortingTests(unittest.TestCase):
         self.assertIs(mode, SortMode.NAME)
         self.assertIs(mode.toggled(), SortMode.SIZE)
 
+    def test_file_entries_sort_by_logical_size_and_skip_directory_scans(self) -> None:
+        root = Path("/root")
+        directory = DirectoryEntry(root / "folder", "folder")
+        smaller = DirectoryEntry(
+            root / "small", "small", EntryKind.FILE, logical_size=10
+        )
+        larger = DirectoryEntry(
+            root / "large", "large", EntryKind.FILE, logical_size=100
+        )
+        model = BrowserModel(root, ResultCache())
+        view_id = model.begin_view(root)
+        model.set_listing(view_id, DirectoryListing(root, (smaller, directory, larger)))
+
+        ordered = model.sorted_records()
+        requests = model.requests_for_missing_results()
+
+        self.assertEqual(
+            [record.entry.name for record in ordered], ["folder", "large", "small"]
+        )
+        self.assertEqual([request.path for request in requests], [directory.path])
+
     def test_visible_scan_requests_precede_offscreen_rows(self) -> None:
         root = Path("/root")
         entries = tuple(
@@ -531,6 +555,76 @@ class SortingTests(unittest.TestCase):
 
 class RenderingTests(unittest.TestCase):
     """Test visible graph behavior for complete size measurements."""
+
+    def test_file_bar_uses_largest_current_directory_item(self) -> None:
+        root = Path("/root")
+        file_path = root / "file"
+        file_entry = DirectoryEntry(file_path, "file", EntryKind.FILE, logical_size=100)
+        file_result = ScanResult(
+            file_path,
+            ScanState.COMPLETE,
+            disk_usage_bytes=25,
+            uncompressed_bytes=100,
+            referenced_bytes=100,
+            scan_method=ScanMethod.COMPSIZE,
+        )
+        directory_path = root / "large-directory"
+        directory_record = DirectoryRecord(
+            DirectoryEntry(directory_path, "large-directory"),
+            ScanResult(directory_path, ScanState.COMPLETE, 150, 200, 200),
+            1,
+        )
+        scales = BarScales.from_records(
+            [DirectoryRecord(file_entry, file_result, 0), directory_record]
+        )
+        row = DirectoryRow(
+            DirectoryRecord(file_entry, file_result, 0),
+            scales,
+        )
+
+        with patch("compsizer._directory_graph_width", return_value=8):
+            rendered = row.render()
+
+        self.assertIn("▓▒▒▒    ", rendered.plain)
+        type_start = NAME_COLUMN_WIDTH + 1
+        self.assertEqual(
+            rendered.plain[type_start : type_start + TYPE_COLUMN_WIDTH], "F"
+        )
+
+    def test_shared_bar_scale_grows_when_a_larger_file_is_measured(self) -> None:
+        root = Path("/root")
+        directory_path = root / "directory"
+        directory_result = ScanResult(directory_path, ScanState.COMPLETE, 75, 100, 100)
+        directory_record = DirectoryRecord(
+            DirectoryEntry(directory_path, "directory"), directory_result, 0
+        )
+        initial_scales = BarScales.from_records([directory_record])
+        earlier_bar = render_bar(
+            directory_result,
+            initial_scales.maximum_for(directory_result),
+            8,
+        )
+
+        file_path = root / "large-file"
+        file_result = ScanResult(
+            file_path,
+            ScanState.COMPLETE,
+            disk_usage_bytes=225,
+            uncompressed_bytes=300,
+            referenced_bytes=300,
+            scan_method=ScanMethod.COMPSIZE,
+        )
+        updated_scales = initial_scales.include(file_result)
+        updated_bar = render_bar(
+            directory_result,
+            updated_scales.maximum_for(directory_result),
+            8,
+        )
+
+        self.assertEqual(initial_scales.maximum_for(directory_result), 100)
+        self.assertEqual(updated_scales.maximum_for(directory_result), 300)
+        self.assertNotEqual(earlier_bar.plain, updated_bar.plain)
+        self.assertEqual(updated_bar.plain, "▓▓▒     ")
 
     def test_zero_size_complete_bar_is_blank(self) -> None:
         result = ScanResult(Path("/root/empty"), ScanState.COMPLETE, 0, 0, 0)
@@ -653,6 +747,7 @@ class RenderingTests(unittest.TestCase):
                 effective_width = max(
                     width,
                     NAME_COLUMN_WIDTH
+                    + TYPE_COLUMN_WIDTH
                     + RATIO_COLUMN_WIDTH
                     + SIZE_COLUMN_WIDTH
                     + FLAGS_COLUMN_WIDTH
@@ -662,12 +757,13 @@ class RenderingTests(unittest.TestCase):
                     1,
                     effective_width
                     - NAME_COLUMN_WIDTH
+                    - TYPE_COLUMN_WIDTH
                     - RATIO_COLUMN_WIDTH
                     - SIZE_COLUMN_WIDTH
                     - FLAGS_COLUMN_WIDTH
                     - 5,
                 )
-                ratio_start = NAME_COLUMN_WIDTH + graph_width + 2
+                ratio_start = NAME_COLUMN_WIDTH + TYPE_COLUMN_WIDTH + graph_width + 3
                 size_start = ratio_start + RATIO_COLUMN_WIDTH + 1
                 flags_start = size_start + SIZE_COLUMN_WIDTH + 1
 
@@ -682,7 +778,7 @@ class RenderingTests(unittest.TestCase):
 class NavigationTests(unittest.TestCase):
     """Test path normalization and direct directory enumeration."""
 
-    def test_enumeration_skips_files_and_handles_directory_symlinks(self) -> None:
+    def test_enumeration_includes_files_and_handles_directory_symlinks(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             (root / "real").mkdir()
@@ -695,13 +791,49 @@ class NavigationTests(unittest.TestCase):
 
             listing = enumerate_directories(root)
 
-            expected_names = [".hidden", "real"]
+            expected_names = [".hidden", "real", "file"]
             if os.name == "nt":
                 expected_names.insert(1, "linked")
             self.assertEqual([entry.name for entry in listing.entries], expected_names)
-            self.assertTrue(
-                all(entry.kind is EntryKind.DIRECTORY for entry in listing.entries)
+            file_entry = next(
+                entry for entry in listing.entries if entry.name == "file"
             )
+            self.assertIs(file_entry.kind, EntryKind.FILE)
+            self.assertEqual(file_entry.logical_size, len("content"))
+
+    def test_file_identity_validation_detects_metadata_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "file"
+            path.write_text("content", encoding="utf-8")
+            metadata = path.stat(follow_symlinks=False)
+            identity = (
+                metadata.st_dev,
+                metadata.st_ino,
+                metadata.st_mtime_ns,
+                metadata.st_ctime_ns,
+            )
+            entry = DirectoryEntry(
+                path,
+                path.name,
+                EntryKind.FILE,
+                metadata.st_size,
+                identity,
+            )
+            changed_entry = DirectoryEntry(
+                path,
+                path.name,
+                EntryKind.FILE,
+                metadata.st_size,
+                (
+                    metadata.st_dev,
+                    metadata.st_ino,
+                    metadata.st_mtime_ns + 1,
+                    metadata.st_ctime_ns,
+                ),
+            )
+
+            self.assertTrue(entry.matches_file_identity(metadata))
+            self.assertFalse(changed_entry.matches_file_identity(metadata))
 
     def test_windows_enumeration_keeps_volume_mount_directories_browsable(
         self,
@@ -711,9 +843,11 @@ class NavigationTests(unittest.TestCase):
             real_directory = MagicMock()
             real_directory.name = "real"
             real_directory.is_dir.return_value = True
+            real_directory.is_file.return_value = False
             mounted_volume = MagicMock()
             mounted_volume.name = "mounted-volume"
             mounted_volume.is_dir.return_value = True
+            mounted_volume.is_file.return_value = False
             scanner = MagicMock()
             scanner.__enter__.return_value = scanner
             scanner.__exit__.return_value = None
@@ -733,6 +867,7 @@ class NavigationTests(unittest.TestCase):
             directory_symlink.name = "directory-link"
             directory_symlink.is_dir.side_effect = (False, True)
             directory_symlink.is_symlink.return_value = True
+            directory_symlink.is_file.return_value = False
             scanner = MagicMock()
             scanner.__enter__.return_value = scanner
             scanner.__exit__.return_value = None
@@ -916,6 +1051,41 @@ class ErrorRunner:
 
     async def close(self) -> None:
         """Stop the fake runner."""
+
+
+class FakeCompsizeRunner(CompsizeRunner):
+    """Return Btrfs measurements and hold directory scans until released."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release_directories = asyncio.Event()
+        self.file_calls: list[Path] = []
+        self.active_files = 0
+        self.maximum_active_files = 0
+
+    async def scan(self, path: Path) -> ScanResult:
+        """Measure one path without starting an external process."""
+
+        if path.is_dir():
+            await self.release_directories.wait()
+        else:
+            self.file_calls.append(path)
+            self.active_files += 1
+            self.maximum_active_files = max(
+                self.maximum_active_files, self.active_files
+            )
+            try:
+                await asyncio.sleep(0.001)
+            finally:
+                self.active_files -= 1
+        return ScanResult(
+            path,
+            ScanState.COMPLETE,
+            50,
+            100,
+            100,
+            scan_method=ScanMethod.COMPSIZE,
+        )
 
 
 class AppTests(unittest.IsolatedAsyncioTestCase):
@@ -1268,6 +1438,167 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.press("escape")
                 self.assertNotIsInstance(app.screen, ScanDetailsScreen)
 
+    async def _wait_until(
+        self, condition: Callable[[], bool], timeout: float = 15.0
+    ) -> None:
+        """Fail if an application condition does not become true in time."""
+
+        deadline = asyncio.get_running_loop().time() + timeout
+        while not condition():
+            if asyncio.get_running_loop().time() >= deadline:
+                self.fail("The application did not reach the expected state.")
+            await asyncio.sleep(0.01)
+
+    @unittest.skipUnless(os.name == "posix", "Btrfs scans require POSIX")
+    async def test_btrfs_files_are_scanned_when_sorting_changes_the_page(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            (root / "folder").mkdir()
+            for index in range(2 * DIRECTORY_PAGE_SIZE + 30):
+                (root / f"file-{index:03}").write_bytes(b"x")
+            runner = FakeCompsizeRunner()
+            app = CompsizerApp(root, runner=runner)
+
+            def page_records() -> list[DirectoryRecord]:
+                start = app._page_index * DIRECTORY_PAGE_SIZE
+                return app.model.sorted_records()[start : start + DIRECTORY_PAGE_SIZE]
+
+            with patch.object(app, "_filesystem_type_for_path", return_value="btrfs"):
+                async with app.run_test(size=(120, 40)) as pilot:
+                    await self._wait_until(
+                        lambda: (
+                            len(app.model.records) == 2 * DIRECTORY_PAGE_SIZE + 31
+                            and app._current_filesystem_type == "btrfs"
+                            and len(app._row_items) == DIRECTORY_PAGE_SIZE
+                            and not app._row_render_lock.locked()
+                        )
+                    )
+                    await pilot.pause()
+                    app.model.sort_mode = SortMode.RATIO
+                    app.action_next_page()
+                    app.action_next_page()
+                    await self._wait_until(
+                        lambda: (
+                            len(app._row_items) == 31
+                            and not app._row_render_lock.locked()
+                        )
+                    )
+                    await pilot.pause()
+                    self.assertEqual(app._page_index, 2)
+                    self.assertEqual(runner.file_calls, [])
+
+                    runner.release_directories.set()
+                    await self._wait_until(
+                        lambda: (
+                            app._page_index == 0
+                            and all(
+                                record.result.state is ScanState.COMPLETE
+                                for record in page_records()
+                            )
+                        )
+                    )
+
+                    self.assertLessEqual(
+                        runner.maximum_active_files, DEFAULT_CONCURRENCY
+                    )
+                    self.assertEqual(
+                        len(runner.file_calls), len(set(runner.file_calls))
+                    )
+
+    @unittest.skipUnless(os.name == "posix", "Btrfs scans require POSIX")
+    async def test_btrfs_file_change_during_scan_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            payload = root / "payload.bin"
+            payload.write_bytes(b"before")
+
+            class ChangingRunner(FakeCompsizeRunner):
+                """Modify the file while its measurement is active."""
+
+                async def scan(self, path: Path) -> ScanResult:
+                    """Change the file before returning its measurement."""
+
+                    os.utime(path, ns=(1, 1))
+                    return await super().scan(path)
+
+            app = CompsizerApp(root, runner=ChangingRunner())
+            with patch.object(app, "_filesystem_type_for_path", return_value="btrfs"):
+                async with app.run_test(size=(120, 40)):
+                    await self._wait_until(
+                        lambda: any(
+                            record.result.state is ScanState.ERROR
+                            for record in app.model.records.values()
+                        )
+                    )
+                    (record,) = app.model.records.values()
+                    self.assertIn(
+                        "File changed during measurement", record.result.error or ""
+                    )
+
+    async def test_ntfs_file_rows_show_per_file_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            payload = root / "payload.bin"
+            payload.write_bytes(b"fixture")
+            api = FakeWindowsFileApi(
+                "NTFS",
+                {
+                    payload.name: WindowsFileMetadata(
+                        file_identity=(1, b"payload-id"),
+                        logical_size=4096,
+                        allocated_size=2048,
+                        is_directory=False,
+                        is_reparse_point=False,
+                        is_compressed=True,
+                        is_sparse=True,
+                    )
+                },
+            )
+            app = CompsizerApp(root, runner=WindowsScanRunner(api))
+
+            async with app.run_test(size=(110, 30)) as pilot:
+                file_row = None
+                for _ in range(100):
+                    file_row = next(
+                        (
+                            row
+                            for row in app._row_widgets.values()
+                            if row.record.entry.name == payload.name
+                        ),
+                        None,
+                    )
+                    if (
+                        file_row is not None
+                        and file_row.record.result.state is ScanState.COMPLETE
+                        and file_row.size.width > 0
+                    ):
+                        break
+                    await pilot.pause(0.01)
+
+                self.assertIsNotNone(file_row)
+                assert file_row is not None
+                result = file_row.record.result
+                self.assertIs(result.scan_method, ScanMethod.NTFS_METADATA)
+                row_text = file_row.render().plain
+                self.assertIn("50.0%", row_text)
+                self.assertIn("▓", row_text)
+                self.assertEqual(
+                    row_text[-FLAGS_COLUMN_WIDTH:].strip(),
+                    "CS",
+                )
+
+                await pilot.press("home")
+                await pilot.press("i")
+                details_text = app.screen.query_one(
+                    "#scan-details-text", Static
+                ).render()
+                self.assertIn("Allocated size: 2.0 KiB (2048 bytes)", str(details_text))
+                self.assertIn("Logical size: 4.0 KiB (4096 bytes)", str(details_text))
+                self.assertIn(
+                    "NTFS-compressed files: 1; sparse files: 1.",
+                    str(details_text),
+                )
+
     async def test_details_show_filesystem_and_scan_method(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -1469,9 +1800,10 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 row_text = row.render().plain
 
                 self.assertEqual(header.size.width, row.size.width)
+                self.assertEqual(header_text.index("T"), row_text.index("D"))
                 self.assertEqual(header_text.index("Bar"), row_text.index("▓"))
                 self.assertEqual(
-                    header_text.rindex("Ratio/Used") + len("Ratio/Used"),
+                    header_text.rindex("Used/Ratio") + len("Used/Ratio"),
                     row_text.rindex("10.0%") + len("10.0%"),
                 )
                 self.assertEqual(
@@ -1493,11 +1825,19 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
 
                 help_text = app.screen.query_one("#help-text", Static).render().plain
                 self.assertIn(
-                    "allocated usage (▓) in the text color and savings (▒) "
+                    "disk usage (▓) in the text color and savings (▒) "
                     "in the theme's success color",
                     help_text,
                 )
-                self.assertIn("uncompressed extent bytes. On NTFS", help_text)
+                self.assertIn(
+                    "directory rows show uncompressed extent bytes and file rows "
+                    "show logical size",
+                    help_text,
+                )
+                self.assertIn("Size sorting keeps directories first", help_text)
+                self.assertIn(
+                    "Bar lengths can change as larger file results arrive", help_text
+                )
                 self.assertIn("allocated bytes with logical bytes", help_text)
                 self.assertIn("a               Show About and license", help_text)
 
@@ -1644,6 +1984,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                         and len(directory_list.children) == DIRECTORY_PAGE_SIZE
                         and len(tree.root.children) == TREE_CHILD_LIMIT + 1
                         and "page 1/3" in app.query_one("#status").render().plain
+                        and "205 entries" in app.query_one("#status").render().plain
                     ):
                         break
                     await pilot.pause(0.01)
@@ -1651,7 +1992,9 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(app.model.records), 205)
                 self.assertEqual(len(directory_list.children), DIRECTORY_PAGE_SIZE)
                 self.assertEqual(len(tree.root.children), TREE_CHILD_LIMIT + 1)
-                self.assertIn("page 1/3", app.query_one("#status").render().plain)
+                status_text = app.query_one("#status").render().plain
+                self.assertIn("page 1/3", status_text)
+                self.assertIn("205 entries", status_text)
 
                 await pilot.press("pagedown")
                 await wait_for_page(1, root / "child-100", DIRECTORY_PAGE_SIZE)
@@ -2083,6 +2426,96 @@ class WindowsScanTests(unittest.IsolatedAsyncioTestCase):
             is_sparse=sparse,
         )
 
+    async def test_ntfs_file_scan_reports_sizes_and_attributes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "payload.bin"
+            path.write_bytes(b"fixture")
+            api = FakeWindowsFileApi(
+                "NTFS",
+                {
+                    path.name: self._metadata(
+                        (1, b"payload-id"),
+                        4096,
+                        2048,
+                        compressed=True,
+                        sparse=True,
+                    )
+                },
+            )
+            runner = WindowsScanRunner(api)
+
+            result = await runner.scan_file(path)
+
+            self.assertIs(result.state, ScanState.COMPLETE)
+            self.assertEqual(result.disk_usage_bytes, 2048)
+            self.assertEqual(result.uncompressed_bytes, 4096)
+            self.assertTrue(result.is_ntfs)
+            self.assertEqual(result.filesystem_type, "NTFS")
+            self.assertIs(result.scan_method, ScanMethod.NTFS_METADATA)
+            self.assertEqual(result.ntfs_compressed_files, 1)
+            self.assertEqual(result.ntfs_sparse_files, 1)
+            self.assertEqual(result.files_scanned, 1)
+            self.assertIs(result.compression_status, CompressionStatus.PRESENT)
+            self.assertEqual(result.ratio, 0.5)
+            await runner.close()
+
+    async def test_ntfs_file_scan_rejects_changes_during_measurement(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "payload.bin"
+            path.write_bytes(b"fixture")
+            initial_metadata = self._metadata(
+                (1, b"payload-id"),
+                4096,
+                2048,
+                compressed=True,
+            )
+            replacement_metadata = self._metadata(
+                (1, b"replacement-id"),
+                4096,
+                2048,
+                compressed=True,
+            )
+
+            class ChangingWindowsFileApi(FakeWindowsFileApi):
+                """Report a replacement file on the verification read."""
+
+                def inspect_path(self, file_path: Path) -> WindowsFileMetadata:
+                    metadata = super().inspect_path(file_path)
+                    if len(self.inspected_names) == 2:
+                        return replacement_metadata
+                    return metadata
+
+            api = ChangingWindowsFileApi("NTFS", {path.name: initial_metadata})
+            runner = WindowsScanRunner(api)
+
+            result = await runner.scan_file(path)
+
+            self.assertIs(result.state, ScanState.ERROR)
+            self.assertIn("File changed during measurement", result.error or "")
+            await runner.close()
+
+    async def test_ntfs_file_scan_skips_reparse_points(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "link.bin"
+            path.write_bytes(b"fixture")
+            api = FakeWindowsFileApi(
+                "NTFS",
+                {
+                    path.name: self._metadata(
+                        None,
+                        reparse=True,
+                    )
+                },
+            )
+            runner = WindowsScanRunner(api)
+
+            result = await runner.scan_file(path)
+
+            self.assertIs(result.state, ScanState.UNAVAILABLE)
+            self.assertTrue(result.is_reparse_point)
+            self.assertEqual(api.filesystem_paths, [])
+            await runner.close()
+
     async def test_ntfs_scan_reports_size_compression_and_sparse_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -2162,12 +2595,15 @@ class WindowsScanTests(unittest.IsolatedAsyncioTestCase):
             graph_width = (
                 120
                 - NAME_COLUMN_WIDTH
+                - TYPE_COLUMN_WIDTH
                 - RATIO_COLUMN_WIDTH
                 - SIZE_COLUMN_WIDTH
                 - FLAGS_COLUMN_WIDTH
                 - 5
             )
-            ratio_start = NAME_COLUMN_WIDTH + 1 + graph_width + 1
+            ratio_start = (
+                NAME_COLUMN_WIDTH + 1 + TYPE_COLUMN_WIDTH + 1 + graph_width + 1
+            )
             size_start = ratio_start + RATIO_COLUMN_WIDTH + 1
             flags_start = size_start + SIZE_COLUMN_WIDTH + 1
             self.assertEqual(header_text.index("Stored/Logical"), ratio_start)
