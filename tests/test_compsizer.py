@@ -1449,6 +1449,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 self.fail("The application did not reach the expected state.")
             await asyncio.sleep(0.01)
 
+    @unittest.skipUnless(os.name == "posix", "Btrfs scans require POSIX")
     async def test_btrfs_files_are_scanned_when_sorting_changes_the_page(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -1504,6 +1505,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                         len(runner.file_calls), len(set(runner.file_calls))
                     )
 
+    @unittest.skipUnless(os.name == "posix", "Btrfs scans require POSIX")
     async def test_btrfs_file_change_during_scan_is_reported(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
