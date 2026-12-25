@@ -35,7 +35,7 @@ from rich.style import Style
 from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult, SuspendNotSupported
-from textual.binding import Binding
+from textual.binding import Binding, BindingType
 from textual.color import Color, ColorParseError
 from textual.containers import Container, Horizontal, Vertical
 from textual.css.query import NoMatches
@@ -2876,7 +2876,7 @@ class DirectoryListView(ListView):
 class HelpScreen(ModalScreen[None]):
     """Show keyboard and data-semantics help over the browser."""
 
-    BINDINGS: ClassVar[list[Binding]] = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "close", "Close", show=False),
         Binding("?", "close", "Close", show=False),
     ]
@@ -2965,7 +2965,7 @@ class HelpScreen(ModalScreen[None]):
 class AboutScreen(ModalScreen[None]):
     """Show Compsizer's copyright and license information."""
 
-    BINDINGS: ClassVar[list[Binding]] = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "close", "Close", show=False),
     ]
 
@@ -3010,7 +3010,7 @@ class AboutScreen(ModalScreen[None]):
 class PathPromptInput(Input):
     """Route arrow keys from the focused path field to its suggestions."""
 
-    BINDINGS: ClassVar[list[Binding]] = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("up", "suggestion_up", "Previous suggestion", show=False),
         Binding("down", "suggestion_down", "Next suggestion", show=False),
     ]
@@ -3039,7 +3039,7 @@ class PathSuggestionItem(ListItem):
 class GoToPathScreen(ModalScreen[Path | None]):
     """Prompt for a directory path and suggest matching child directories."""
 
-    BINDINGS: ClassVar[list[Binding]] = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "cancel", "Cancel", show=False, priority=True),
         Binding("tab", "accept_suggestion", "Complete", show=False, priority=True),
     ]
@@ -3386,7 +3386,7 @@ class GoToPathScreen(ModalScreen[Path | None]):
 class ScanDetailsScreen(ModalScreen[None]):
     """Show the selected row's scan result and full diagnostics."""
 
-    BINDINGS: ClassVar[list[Binding]] = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "close", "Close", show=False),
         Binding("i", "close", "Close", show=False),
     ]
@@ -3513,7 +3513,7 @@ class ScanDetailsScreen(ModalScreen[None]):
 class ElevatedScanPrompt(ModalScreen[bool]):
     """Ask whether to authorize elevated ``compsize`` scans."""
 
-    BINDINGS: ClassVar[list[Binding]] = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("y", "authorize", "Authorize", show=False),
         Binding("enter", "authorize", "Authorize", show=False, priority=True),
         Binding("n", "decline", "Continue without", show=False),
@@ -3638,7 +3638,7 @@ class CompsizerApp(App[None]):
 
     TITLE = "compsizer"
     CSS = APP_CSS
-    BINDINGS: ClassVar[list[Binding]] = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("q", "quit_app", "Quit"),
         Binding("pageup", "previous_page", "Previous page", priority=True),
         Binding("pagedown", "next_page", "Next page", priority=True),
