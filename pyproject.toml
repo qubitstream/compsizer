@@ -1,0 +1,28 @@
+[project]
+name = "compsizer"
+version = "0.2.0"
+description = "Browse directories and filesystem size statistics in a terminal UI"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{ name = "Christoph Haunschmidt" }]
+requires-python = ">=3.11"
+dependencies = [
+    "textual>=8.2.8",
+]
+
+[project.scripts]
+compsizer = "compsizer:main"
+
+[build-system]
+requires = ["uv_build>=0.12.0,<0.15.0"]
+build-backend = "uv_build"
+
+[tool.ruff.lint]
+extend-select = ["I"]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17.8",
+    "ty>=1.5.0",
+]

@@ -1,11 +1,3 @@
-#!/usr/bin/env -S uv run --script
-# /// script
-# requires-python = ">=3.11"
-# dependencies = [
-#     "textual>=8.2.8",
-# ]
-# ///
-
 # Copyright (C) 2026 Christoph Haunschmidt
 # SPDX-License-Identifier: GPL-3.0-or-later
 
