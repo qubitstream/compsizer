@@ -96,12 +96,10 @@ validated.
 - GNU `du` and `sudo` are not Windows fallback mechanisms.
 - This work does not include ZFS, ReFS deduplication, F2FS, APFS, or compressed
   read-only image filesystems.
-- This work does not require a multi-file package or a change to the
-  single-script project structure.
 
 ## Acceptance criteria
 
-- `uv run --script compsizer.py` starts on a supported Windows system.
+- `uv run compsizer` starts on a supported Windows system.
 - Windows 10 and newer are supported.
 - The app works interactively from the standard Windows Command Prompt
   (`cmd.exe`); Windows Terminal is not required.

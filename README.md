@@ -23,7 +23,7 @@ NTFS. Entry names appear first; size results fill in as scans finish.
 
 - Python 3.11 or newer and [`uv`](https://docs.astral.sh/uv/).
 - A terminal that supports interactive text apps. `uv` installs the app's
-  Textual dependency when you run it; no separate install step is needed.
+  Textual dependency automatically.
 - **Linux:** Btrfs and `compsize` are needed for Btrfs compression data. If a
   scan needs more permission, Compsizer asks before running `compsize` with
   `sudo`; the app itself never runs as root. If you decline, GNU `du` from
@@ -34,28 +34,35 @@ NTFS. Entry names appear first; size results fill in as scans finish.
 
 ## Run it
 
-From the project folder, start in the current directory:
+Run Compsizer directly from GitHub. This needs `uv` and Git:
 
 ```console
-uv run --script compsizer.py
+uvx --from git+https://github.com/qubitstream/compsizer compsizer
 ```
 
-On Linux, pass a starting folder:
+To install the `compsizer` command permanently:
 
 ```console
-uv run --script compsizer.py "$HOME/Videos"
+uv tool install git+https://github.com/qubitstream/compsizer
 ```
 
-On Windows, run the same command from `cmd.exe`:
+Then start it in the current directory, or pass a starting folder:
+
+```console
+compsizer
+compsizer "$HOME/Videos"
+```
+
+On Windows, use the same commands from `cmd.exe`:
 
 ```bat
-uv run --script compsizer.py "C:\Users\Ada\Videos"
+compsizer "C:\Users\Ada\Videos"
 ```
 
 To append diagnostic logs, including debug details, to a UTF-8 file:
 
 ```console
-uv run --script compsizer.py --log-file compsizer.log
+compsizer --log-file compsizer.log
 ```
 
 Log files may include full filesystem paths.
@@ -112,11 +119,19 @@ its child folders, for example `\\server\share\`.
 - Results are cached only while Compsizer is running. Press `r` to refresh after
   files change.
 
-## Run the tests
+## Development
+
+From the project folder, run the app and the checks:
 
 ```console
-uv run --with textual python -m unittest discover -s tests -v
+uv run compsizer
+uv run python -m unittest discover -s tests -v
+uv run ruff check
+uv run ruff format --check
+uv run ty check src
 ```
+
+Version 0.1.0 is the last version that is one standalone script.
 
 ## License
 
