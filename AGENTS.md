@@ -7,10 +7,33 @@ You MUST read this file before making any changes to the project.
 Compsizer is a Python 3.11+ Textual TUI for browsing directories and viewing
 Btrfs compression statistics collected by the external `compsize` command.
 Its primary design constraint is immediate filesystem navigation with bounded
-asynchronous scans. Runtime dependencies are declared in PEP 723 metadata and
-managed with `uv`.
+asynchronous scans.
 
-The script is not a Python package or module-based project; its dependencies are declared inline using PEP 723 metadata and it is run with `uv`.
+Compsizer is a Python package in `src/compsizer/`. `pyproject.toml` declares its
+metadata and dependencies. `uv` manages the environment.
+
+## Project Structure
+
+| Path                          | Responsibility                                                |
+| ----------------------------- | ------------------------------------------------------------- |
+| `src/compsizer/models.py`     | Shared data types, protocols, and path helpers                |
+| `src/compsizer/filesystem.py` | Directory listing and filesystem detection                    |
+| `src/compsizer/windows.py`    | Windows metadata API and NTFS scans                           |
+| `src/compsizer/compsize.py`   | `compsize` parser, `compsize` and `du` scans, elevation       |
+| `src/compsizer/browser.py`    | Result cache, sorting, browser state, and scan scheduling     |
+| `src/compsizer/rendering.py`  | Text formatting, bars, and theme styles                       |
+| `src/compsizer/widgets.py`    | Entry rows, column header, and list view                      |
+| `src/compsizer/screens.py`    | Modal dialogs                                                 |
+| `src/compsizer/app.py`        | Textual application                                           |
+| `src/compsizer/cli.py`        | Command line and logging setup                                |
+| `tests/`                      | One test module for each area; shared fakes are in `fakes.py` |
+
+- New code MUST go into the module that owns its responsibility.
+- You SHOULD NOT add a module unless no existing module fits.
+- You MUST NOT add subpackages without approval.
+- Modules MUST NOT import each other in a cycle.
+- Only `widgets.py`, `screens.py`, `app.py`, and `rendering.py` MAY import Textual or Rich.
+- You MUST update the table when you add, remove, or rename a module.
 
 ## Normative Language
 
@@ -39,21 +62,23 @@ The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHALL NOT**, **
 
 ## Compatibility
 
-- You MUST inspect the script's PEP 723 inline metadata, especially `requires-python`, before using language or standard-library features that depend on a particular Python version.
-- You MUST preserve the Python versions supported by the script unless the task explicitly authorizes changing them.
-- You MUST preserve the script's documented externally observable behavior unless the task explicitly requires a breaking change.
+- You MUST inspect `requires-python` in `pyproject.toml` before using language or standard-library features that depend on a particular Python version.
+- You MUST preserve the supported Python versions unless the task explicitly authorizes changing them.
+- You MUST preserve documented externally observable behavior unless the task explicitly requires a breaking change.
 - You SHOULD avoid breaking undocumented behavior when existing usage indicates that callers rely on it.
 - Breaking changes MUST be clearly identified in the completion summary.
 
 ## Python Environment and Tooling
 
-- You MUST use `uv` to run the script and manage its dependencies.
-- The script's PEP 723 `# /// script` metadata block MUST be the authoritative location for its Python version requirement and runtime dependencies.
-- You MUST NOT create or maintain a `pyproject.toml`, Python package, or project-level `uv.lock` for this repository.
+- You MUST use `uv` to run the project and manage its dependencies.
+- `pyproject.toml` MUST be the only source for the Python version, dependencies, and tool settings.
 - You MUST NOT install project dependencies directly with `pip`.
-- You MUST run the script with `uv run --script SCRIPT.py`.
-- When adding or removing a dependency, you MUST update the inline metadata using `uv add --script SCRIPT.py PACKAGE` or `uv remove --script SCRIPT.py PACKAGE`; manually editing dependency declarations is NOT RECOMMENDED.
-- If a script lockfile is intentionally used, you MUST update it with `uv lock --script SCRIPT.py` and MUST NOT edit it manually. Do not create or update a script lockfile when dependencies have not changed.
+- You MUST run the application with `uv run compsizer`.
+- You MUST add or remove runtime dependencies with `uv add PACKAGE` or `uv remove PACKAGE`.
+- You MUST add or remove development tools with `uv add --dev PACKAGE` or `uv remove --dev PACKAGE`.
+- You MUST commit `uv.lock` with each dependency change.
+- You MUST NOT edit `uv.lock` manually.
+- You MUST NOT upgrade locked versions unless the task requires it.
 
 ## Style and Formatting
 
@@ -66,10 +91,10 @@ The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHALL NOT**, **
 - You MUST update or remove comments and logging that become inaccurate because of your changes.
 - You MUST NOT remove diagnostically useful logging without a clear reason.
 - You MUST annotate all function and method signatures, including parameters and return types.
-- You MUST annotate script-level and class-level attributes when their types are not trivially obvious.
+- You MUST annotate module-level and class-level attributes when their types are not trivially obvious.
 - You MUST use PEP 604 union syntax, such as `str | None`, instead of `Optional[str]`.
-- You MUST use built-in generic types, such as `list[str]` and `dict[str, int]`, instead of legacy `typing` aliases where supported by the script's Python version.
-- You MUST format and lint the script with Ruff. Since this repository has no `pyproject.toml`, use an explicitly configured Ruff tool or Ruff's defaults.
+- You MUST use built-in generic types, such as `list[str]` and `dict[str, int]`, instead of legacy `typing` aliases where supported by the project's Python version.
+- You MUST format and lint the code with the locked Ruff version.
 - You MUST review all changes produced by automatic formatters or fixers.
 - You MUST NOT apply broad automatic fixes that modify unrelated files.
 
@@ -104,7 +129,7 @@ def calculate_total(items: list[Item], tax_rate: float = 0.0) -> float:
 
 - Paths in Markdown documents MUST be relative to the project root unless an external path is essential to the documentation.
 - You MUST NOT expose absolute local paths outside the project root.
-- Commands in Markdown SHOULD use `uv run --script SCRIPT.py` rather than an absolute interpreter path.
+- Commands in Markdown SHOULD use `uv run compsizer` rather than an absolute interpreter path.
 - You SHOULD format modified Markdown files with `mdformat --number <MDFILE>` before completion if `mdformat` is available and configured for the project.
 - You MUST review formatter output.
 - You MUST NOT reformat unrelated Markdown files.
@@ -129,13 +154,16 @@ def calculate_total(items: list[Item], tax_rate: float = 0.0) -> float:
 - You MUST NOT use wildcard imports.
 - Imports MUST be grouped in this order:
   - standard library;
-  - third-party packages.
-- The script MUST NOT import from local project modules; shared functionality should remain in the script unless the project structure is explicitly changed.
+  - third-party packages;
+  - `compsizer` modules.
+- You MUST use absolute imports, such as `from compsizer.models import ScanResult`.
+- You MUST import a name from the module that defines it.
+- `__init__.py` MUST NOT re-export names or cause side effects.
 - Import ordering and formatting MUST comply with the applicable Ruff configuration or Ruff's defaults.
 - You SHOULD reuse existing dependencies and internal utilities before introducing new functionality.
 - You MUST NOT add a dependency solely to avoid implementing trivial functionality.
 - Before proposing a dependency, you MUST consider its maintenance status, license, security posture, transitive dependency cost, and compatibility with supported Python versions.
-- Dependency version constraints MUST follow the conventions used in the script's inline metadata.
+- Dependency version constraints MUST follow the conventions used in `pyproject.toml`.
 
 ## Generated Files
 
@@ -184,13 +212,15 @@ def calculate_total(items: list[Item], tax_rate: float = 0.0) -> float:
 
 ## Testing and Quality Checks
 
-- You MUST inspect the script's inline metadata, repository documentation, and CI configuration to determine the authoritative test, lint, formatting, and type-check commands.
+- You MUST inspect `pyproject.toml`, repository documentation, and CI configuration to determine the authoritative test, lint, formatting, and type-check commands.
 
-- Behavior changes MUST be covered by new or updated tests when an authorized test harness exists and can be used without turning this into a multi-file project. Otherwise, behavior MUST be validated with focused executable or smoke checks.
+- Behavior changes MUST be covered by new or updated tests.
+
+- Tests MUST go into the module in `tests/` that matches the changed code.
 
 - When tests are omitted, you MUST explain why and report the checks used instead.
 
-- Bug fixes SHOULD include a regression check that fails without the fix, either in the script's supported execution paths or in an authorized test harness.
+- Bug fixes SHOULD include a regression check that fails without the fix.
 
 - You MUST NOT weaken, delete, skip, or broadly mock tests merely to make a change pass.
 
@@ -200,35 +230,16 @@ def calculate_total(items: list[Item], tax_rate: float = 0.0) -> float:
 
 - You SHOULD run the broader applicable test suite after the focused tests pass.
 
-- You MUST run the configured type checker when typed code is changed and a type checker is configured.
-
-- You MUST run the following Ruff checks against the script before considering a task complete, substituting its actual filename for `SCRIPT.py`:
+- You MUST run these checks before you consider a task complete:
 
   ```console
-  uv run --with ruff ruff check SCRIPT.py
-  uv run --with ruff ruff format --check SCRIPT.py
+  uv run python -m unittest discover -s tests
+  uv run ruff check
+  uv run ruff format --check
+  uv run ty check src
   ```
 
-- You MUST run `ty` to type-check the script whenever typed code is changed.
-  `ty` is the configured type checker for this project. Run it with:
-
-  ```console
-  uv run --with ty ty check SCRIPT.py
-  ```
-
-  Because the script's dependencies are declared inline via PEP 723, `ty` MUST
-  be given access to those third-party types (for example `pillow`) by
-  prepending the script environment's site-packages to `PYTHONPATH`:
-
-  ```console
-  PYTHONPATH="$(uv run --with pillow python -c 'import PIL,os;print(os.path.dirname(os.path.dirname(PIL.__file__)))')" uv run --with ty ty check SCRIPT.py
-  ```
-
-- You SHOULD use the following command to correct formatting when necessary, substituting the actual filename for `SCRIPT.py`:
-
-  ```console
-  uv run --with ruff ruff format SCRIPT.py
-  ```
+- You SHOULD correct formatting with `uv run ruff format`.
 
 - You MAY use Ruff's automatic fixes when appropriate.
 
@@ -269,13 +280,13 @@ def calculate_total(items: list[Item], tax_rate: float = 0.0) -> float:
 When performing a task, you SHOULD:
 
 - Read all applicable instruction files.
-- Inspect the script's inline metadata, relevant documentation, and CI configuration.
+- Inspect `pyproject.toml`, relevant documentation, and CI configuration.
 - Inspect the current working tree when the project is stored in a Git repository.
 - Inspect the existing implementation before designing a replacement.
 - Reuse existing helpers, abstractions, and project conventions where appropriate.
 - Identify the smallest coherent change that satisfies the task.
 - Implement the change without unrelated cleanup.
-- Add or update relevant checks without introducing a package, module hierarchy, or unauthorized separate test project.
+- Add or update the relevant tests.
 - Run focused checks, followed by broader applicable checks.
 - Review the final diff for correctness, scope, security, and accidental changes.
 
